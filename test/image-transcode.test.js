@@ -8,9 +8,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const EXTENSION_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TEST_DIST_DIR = join(EXTENSION_ROOT, ".test-transcode-dist");
 const TSCONFIG_PATH = join(TEST_DIST_DIR, "tsconfig.test.json");
-const NPX_COMMAND = process.platform === "win32" ? (process.env.ComSpec || "cmd.exe") : "npx";
+const TSC_SCRIPT = join(EXTENSION_ROOT, "node_modules", "typescript", "bin", "tsc");
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const BMP_BYTES = Buffer.from([0x42, 0x4d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+const BOUNDED_BMP_TO_PNG_ARGS = [
+  "-limit", "area", "100MP",
+  "-limit", "memory", "256MiB",
+  "-limit", "map", "512MiB",
+  "-limit", "disk", "512MiB",
+  "bmp:-",
+  "png:-",
+];
 
 function compileTestModules() {
   rmSync(TEST_DIST_DIR, { recursive: true, force: true });
@@ -39,12 +47,7 @@ function compileTestModules() {
     "utf-8",
   );
 
-  const commandArgs =
-    process.platform === "win32"
-      ? ["/d", "/s", "/c", `npx --yes -p typescript@5.7.3 tsc -p ${TSCONFIG_PATH}`]
-      : ["--yes", "-p", "typescript@5.7.3", "tsc", "-p", TSCONFIG_PATH];
-
-  execFileSync(NPX_COMMAND, commandArgs, {
+  execFileSync(process.execPath, [TSC_SCRIPT, "-p", TSCONFIG_PATH], {
     cwd: EXTENSION_ROOT,
     stdio: "pipe",
   });
@@ -96,6 +99,59 @@ test("transcodeToSupportedFormat upgrades the image/jpg alias to image/jpeg with
   assert.equal(calls.length, 0);
 });
 
+test("transcodeToSupportedFormat rejects MIME and byte-signature mismatches", () => {
+  const { runner, calls } = makeRunner(() => {
+    throw new Error("should not be called");
+  });
+
+  assert.throws(
+    () => transcodeToSupportedFormat(
+      { bytes: new Uint8Array(BMP_BYTES), mimeType: "image/png" },
+      { runner },
+    ),
+    /does not match declared MIME type image\/png/,
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("transcodeToSupportedFormat enforces input and output byte limits", () => {
+  const input = makeRunner(() => ({
+    status: 0,
+    stdout: PNG_BYTES,
+    stderr: Buffer.alloc(0),
+    pid: 0,
+    output: [],
+    signal: null,
+  }));
+
+  assert.throws(
+    () => transcodeToSupportedFormat(
+      { bytes: new Uint8Array(BMP_BYTES), mimeType: "image/bmp" },
+      { runner: input.runner, environment: { PI_IMAGE_TOOLS_MAX_IMAGE_BYTES: "4" } },
+    ),
+    /Clipboard image is too large/,
+  );
+  assert.equal(input.calls.length, 0);
+
+  const output = makeRunner(() => ({
+    status: 0,
+    stdout: Buffer.concat([PNG_BYTES, Buffer.alloc(8)]),
+    stderr: Buffer.alloc(0),
+    pid: 0,
+    output: [],
+    signal: null,
+  }));
+
+  assert.throws(
+    () => transcodeToSupportedFormat(
+      { bytes: new Uint8Array(BMP_BYTES), mimeType: "image/bmp" },
+      { runner: output.runner, environment: { PI_IMAGE_TOOLS_MAX_IMAGE_BYTES: "12" } },
+    ),
+    /Transcoded image is too large/,
+  );
+  assert.equal(output.calls.length, 1);
+});
+
 test("transcodeToSupportedFormat invokes ImageMagick to convert image/bmp to image/png", () => {
   const { runner, calls } = makeRunner(() => ({
     status: 0,
@@ -111,7 +167,7 @@ test("transcodeToSupportedFormat invokes ImageMagick to convert image/bmp to ima
   assert.deepEqual(Buffer.from(result.bytes), PNG_BYTES);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].command, "magick");
-  assert.deepEqual(calls[0].args, ["bmp:-", "png:-"]);
+  assert.deepEqual(calls[0].args, BOUNDED_BMP_TO_PNG_ARGS);
   assert.equal(calls[0].inputLength, BMP_BYTES.length);
 });
 
@@ -128,7 +184,7 @@ test("transcodeToSupportedFormat normalizes the source MIME before deriving the 
     { bytes: new Uint8Array(BMP_BYTES), mimeType: "IMAGE/BMP; charset=binary" },
     { runner },
   );
-  assert.deepEqual(calls[0].args, ["bmp:-", "png:-"]);
+  assert.deepEqual(calls[0].args, BOUNDED_BMP_TO_PNG_ARGS);
 });
 
 test("transcodeToSupportedFormat uses only the modern magick launcher by default on Windows", () => {
@@ -144,7 +200,7 @@ test("transcodeToSupportedFormat uses only the modern magick launcher by default
     /unsupported format "image\/x-ms-bmp".*ImageMagick \(`magick`\)/s,
   );
   assert.deepEqual(calls.map((c) => c.command), ["magick"]);
-  assert.deepEqual(calls[0].args, ["bmp:-", "png:-"]);
+  assert.deepEqual(calls[0].args, BOUNDED_BMP_TO_PNG_ARGS);
 });
 
 test("transcodeToSupportedFormat falls back to `convert` when `magick` is missing on Unix-like platforms", () => {

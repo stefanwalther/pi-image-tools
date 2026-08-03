@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Added
+- Added a UI-only **NOT SENT** confirmation before clipboard or recent images enter the draft.
+- Added configurable 24-hour cache expiry and a cache-disable environment switch.
+- Added raster-signature validation for clipboard and recent-file image payloads.
+- Added unique attachment-marker IDs so deleting one of several images cannot attach the wrong pending payload.
+- Added submit-time visual confirmation for images attached through Pi's built-in paste path.
+- Added a macOS/tmux Sixel fallback that runs only after tmux advertises Sixel support and ImageMagick reports a Sixel writer.
+
+### Changed
+- Deferred clipboard-image cache writes until the attachment marker is actually submitted.
+- Hardened cache and opt-in debug-log permissions to `0700` directories and `0600` files.
+- Enforced image byte limits before and after external transcoding and applied bounded ImageMagick area, memory, map, and disk limits.
+- Extended peer compatibility through Pi 0.83, smoke-tested the `Ctrl+V` flow on Pi 0.83, and pinned the development TypeScript toolchain.
+- Documented the recommended macOS `Ctrl+V` workflow prominently, including the two-Enter send flow, `/paste-image` fallback, and the Option/Alt compose-key caveat.
+
+### Fixed
+- Required every image to render during visual confirmation and rejected submissions above the three-image preview limit.
+- Bounded encoded input before base64 normalization, rejected malformed base64 before decoding, and validated session-replayed image payloads before native or Sixel preview rendering.
+- Rejected Sixel converter output containing embedded terminal controls and sanitized control characters in terminal-facing filenames, paths, and errors.
+- Removed unverified WezTerm/iTerm2 tmux passthrough after a real-terminal smoke test produced a blank preview; macOS/tmux now uses the verified Sixel fallback and otherwise fails closed.
+- Increased the bounded macOS Sixel capability-probe timeout to avoid false negatives during cold Pi startup.
+
+### Removed
+- Removed the install lifecycle hook that delegated to an unpinned script outside this package.
+- Removed the ineffective `brace-expansion` override because npm cannot supersede Pi's published shrinkwrap; production audit scope and the upstream development advisory are documented instead.
+- Removed the legacy serialized preview-message renderer so session data cannot supply terminal control sequences.
+
 ## [1.4.0] - 2026-07-03
 
 ### Added

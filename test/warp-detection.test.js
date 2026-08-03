@@ -19,7 +19,7 @@ const PI_TUI_VERSION = requireFromHere("@earendil-works/pi-tui/package.json").ve
 const EXTENSION_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TEST_DIST_DIR = join(EXTENSION_ROOT, ".test-warp-dist");
 const TSCONFIG_PATH = join(TEST_DIST_DIR, "tsconfig.test.json");
-const NPX_COMMAND = process.platform === "win32" ? (process.env.ComSpec || "cmd.exe") : "npx";
+const TSC_SCRIPT = join(EXTENSION_ROOT, "node_modules", "typescript", "bin", "tsc");
 const DISABLE_SIXEL_ENV = "PI_IMAGE_TOOLS_DISABLE_SIXEL";
 const FORCE_SIXEL_ENV = "PI_IMAGE_TOOLS_FORCE_SIXEL";
 
@@ -85,12 +85,7 @@ function compileTestModules() {
     "utf-8",
   );
 
-  const commandArgs =
-    process.platform === "win32"
-      ? ["/d", "/s", "/c", `npx --yes -p typescript@5.7.3 tsc -p ${TSCONFIG_PATH}`]
-      : ["--yes", "-p", "typescript@5.7.3", "tsc", "-p", TSCONFIG_PATH];
-
-  execFileSync(NPX_COMMAND, commandArgs, {
+  execFileSync(process.execPath, [TSC_SCRIPT, "-p", TSCONFIG_PATH], {
     cwd: EXTENSION_ROOT,
     stdio: "pipe",
   });
@@ -177,6 +172,31 @@ function linuxSixelProcessRunner(spy) {
   };
 }
 
+function darwinSixelProcessRunner(spy) {
+  return (command, args) => {
+    spy.push({ command, args: [...args] });
+    if (command === "tmux") {
+      return Promise.resolve({
+        status: 0,
+        stdout: Buffer.from("RGB,sixel,hyperlinks\n"),
+        stderr: Buffer.alloc(0),
+      });
+    }
+    if (args[0] === "-list") {
+      return Promise.resolve({
+        status: 0,
+        stdout: Buffer.from("      SIXEL* SIXEL     rw-   DEC SIXEL Graphics Format\n"),
+        stderr: Buffer.alloc(0),
+      });
+    }
+    return Promise.resolve({
+      status: 0,
+      stdout: Buffer.from(SIXEL_SEQUENCE),
+      stderr: Buffer.alloc(0),
+    });
+  };
+}
+
 compileTestModules();
 
 const imagePreviewModule = await import(
@@ -185,11 +205,9 @@ const imagePreviewModule = await import(
 const { buildPreviewItems } = imagePreviewModule;
 
 // Probe whether the locally-resolved pi-tui supports Warp detection (added in
-// 0.79.7). The extension's top-level node_modules currently resolves
-// @earendil-works/pi-tui to an older line that predates Warp, so detector-level
-// Warp assertions are skipped here and auto-activate once the devDependency is
-// bumped to ^0.79.7. Warp ROUTING stays covered unconditionally below via
-// setCapabilities() injection, which simulates the exact v0.79.7 capability.
+// 0.79.7). Detector-level assertions remain compatible with older supported
+// peer lines, while Warp routing is covered unconditionally below through
+// setCapabilities() injection.
 const WARP_DETECT_SUPPORTED = withTerminalEnv({ TERM_PROGRAM: "WarpTerminal" }, () => {
   resetCapabilitiesCache();
   return detectCapabilities(() => false).images === "kitty";
@@ -237,8 +255,9 @@ test("Warp terminal (kitty graphics) routes to native image path and skips sixel
 });
 
 // ---------------------------------------------------------------------------
-// Scenario 2: Warp under tmux -> images disabled (falsy) -> sixel fallback
-//             attempted on win32/linux; skipped on macOS (graceful, no crash).
+// Scenario 2: Warp under tmux -> images disabled (falsy) -> Sixel fallback
+//             attempted on all supported platforms when the required converter
+//             and, on macOS, verified tmux client support are available.
 // ---------------------------------------------------------------------------
 
 test("Warp under tmux falls back to sixel on Windows (images disabled)", async () => {
@@ -273,23 +292,20 @@ test("Warp under tmux falls back to sixel on Linux (images disabled)", async () 
   assert.equal(spy.length, 2, "expected detection then conversion img2sixel calls");
 });
 
-test("Warp under tmux on macOS skips sixel gracefully without crashing", async () => {
+test("Warp under tmux on macOS uses Sixel after verifying client support", async () => {
   setCapabilities(WARP_UNDER_TMUX_CAPS);
-  const calls = [];
+  const spy = [];
 
   const items = await buildPreviewItems([SAMPLE_IMAGE], {
-    environment: {},
+    environment: { TMUX: "/tmp/tmux" },
     platform: "darwin",
-    sixelPowerShellRunner: makeGuardRunner(calls),
-    sixelProcessRunner: makeGuardRunner(calls),
+    sixelProcessRunner: darwinSixelProcessRunner(spy),
   });
 
   assert.equal(items.length, 1);
-  assert.equal(items[0].protocol, "native", "macOS must not attempt sixel (platform gate)");
-  assert.equal(items[0].data, SAMPLE_IMAGE.data);
-  assert.equal(items[0].sixelSequence, undefined);
-  assert.equal(items[0].warning, undefined, "no sixel-unavailable warning on the macOS skip path");
-  assert.equal(calls.length, 0, "sixel runner must not be invoked on macOS");
+  assert.equal(items[0].protocol, "sixel");
+  assert.equal(items[0].sixelSequence, WRAPPED_SIXEL_SEQUENCE);
+  assert.deepEqual(spy.map(({ command }) => command), ["tmux", "magick", "magick"]);
 });
 
 // ---------------------------------------------------------------------------

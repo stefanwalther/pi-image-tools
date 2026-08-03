@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const EXTENSION_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TEST_DIST_DIR = join(EXTENSION_ROOT, ".test-debug-dist");
 const TSCONFIG_PATH = join(TEST_DIST_DIR, "tsconfig.test.json");
-const NPX_COMMAND = process.platform === "win32" ? (process.env.ComSpec || "cmd.exe") : "npx";
+const TSC_SCRIPT = join(EXTENSION_ROOT, "node_modules", "typescript", "bin", "tsc");
 const DEBUG_CONFIG = {
   shortcuts: {
     avoidBuiltinConflicts: false,
@@ -44,12 +44,7 @@ function compileTestModules() {
     "utf-8",
   );
 
-  const commandArgs =
-    process.platform === "win32"
-      ? ["/d", "/s", "/c", `npx --yes -p typescript@5.7.3 tsc -p ${TSCONFIG_PATH}`]
-      : ["--yes", "-p", "typescript@5.7.3", "tsc", "-p", TSCONFIG_PATH];
-
-  execFileSync(NPX_COMMAND, commandArgs, {
+  execFileSync(process.execPath, [TSC_SCRIPT, "-p", TSCONFIG_PATH], {
     cwd: EXTENSION_ROOT,
     stdio: "pipe",
   });
@@ -99,6 +94,10 @@ test("enabled debug logger writes on flush and redacts secret fields", async () 
     assert.match(logContent, /"token":"\[REDACTED\]"/);
     assert.match(logContent, /"safe":"visible"/);
     assert.doesNotMatch(logContent, /secret-key|secret-token/);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(join(root, "debug")).mode & 0o777, 0o700);
+      assert.equal(statSync(join(root, "debug", "debug.log")).mode & 0o777, 0o600);
+    }
   });
 });
 

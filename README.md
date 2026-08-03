@@ -9,19 +9,52 @@
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/Y8Y01PSSVR)
 
 Image attachment and preview extension for the **Pi coding agent**.
-`pi-image-tools` lets you attach clipboard images or recent screenshots to your next user message, then preview them inline in the TUI before the message is sent.
+`pi-image-tools` lets you inspect clipboard images or recent screenshots in a UI-only confirmation before attaching them to a draft, then renders submitted images inline in the TUI.
 <img width="1360" height="752" alt="image" src="https://github.com/user-attachments/assets/c7b462c4-6316-495e-a3fa-5a7e22edd91f" />
 
 </div>
+
+## Start here: recommended macOS workflow
+
+For a predictable everyday workflow in WezTerm, with or without tmux, let `pi-image-tools` own **Ctrl+V** instead of relying on **Alt+V**.
+
+### One-time setup
+
+1. Add or merge this entry in Pi's `~/.pi/agent/keybindings.json` to disable Pi's built-in image-paste action:
+
+   ```json
+   {
+     "app.clipboard.pasteImage": []
+   }
+   ```
+
+2. Leave `shortcuts.pasteImage` unset so the extension automatically claims the now-free `Ctrl+V`, or explicitly set it to `"ctrl+v"` in the extension's `config.json`.
+3. Restart Pi or reload extensions.
+
+`Alt+V` may appear to do nothing when macOS Option/Alt is configured as a compose key: the terminal turns the keystroke into text instead of sending a Meta key to Pi. You do not need to change that terminal behavior; use `Ctrl+V` for this extension.
+
+### Daily flow
+
+```text
+Copy an actual image → Ctrl+V → inspect the NOT SENT preview
+                       → Enter attaches it to the draft
+                       → Enter again sends the draft
+```
+
+- Press **Escape** at the preview to cancel without attaching anything.
+- After the first Enter, you can add text or delete the image marker before sending.
+- Use `/paste-image` as the always-available fallback if a shortcut does not reach Pi.
+- Inside tmux on macOS, confirmation uses Sixel only when tmux advertises Sixel support and ImageMagick has a Sixel writer; otherwise it refuses the attachment rather than showing a blank preview.
 
 ## Features
 
 - **Clipboard image attach** with `/paste-image` and keyboard shortcuts
 - **Recent image picker** for screenshots and cached clipboard images
-- **Inline preview rendering** in the TUI chat before the message is sent
+- **UI-only pre-send confirmation** that keeps preview bytes out of session history and LLM context
+- **Inline preview rendering** for submitted images in the TUI chat
 - **Cross-platform recent image discovery** for Windows, Linux, and macOS
 - **Multiple clipboard backends** with platform-specific fallbacks
-- **Recent-cache persistence** so clipboard images also appear in the recent picker
+- **Private, expiring recent-cache persistence** after a clipboard image is actually submitted
 - **Terminal image safety** that preserves inline image protocol rows during width fitting
 
 ## Platform support
@@ -31,7 +64,7 @@ Image attachment and preview extension for the **Pi coding agent**.
 | Windows | Yes | Yes | Uses native clipboard module first, then PowerShell fallback |
 | Linux | Yes | Yes | Requires a graphical session; uses `wl-paste` or `xclip`, then native module fallback |
 | WSL2 (WSLg) | Yes | Yes | Linux providers see Windows clipboard images as `image/bmp`; install ImageMagick (`magick`/`convert`) so they can be transcoded to PNG before attaching |
-| macOS | Yes | Yes | Uses `pngpaste` first, then `osascript` and native module fallbacks |
+| macOS | Yes | Yes | Uses `pngpaste` first, then `osascript` and native module fallbacks; inside tmux, visual confirmation requires tmux Sixel support and ImageMagick with a Sixel writer |
 | Termux / headless Linux | No | Limited | Clipboard image paste is disabled without a graphical session |
 
 ## Installation
@@ -75,9 +108,9 @@ or simply:
 /paste-image
 ```
 
-This reads an image from your clipboard and queues it for attachment. A marker (`[󰈟 Image Attached]`) is inserted into your draft. When you send the message, the marker is removed and the image payload is attached.
+This reads and validates the clipboard image, then opens a visual confirmation marked **NOT SENT**. Press **Enter** to attach the verified image to the draft or **Escape** to cancel. Only after confirmation is a uniquely identified marker (for example, `[󰈟 Image Attached #a1b2c3d4e5f6]`) inserted into the editor.
 
-> Remove all markers from the draft before sending if you want to discard pending images.
+When you submit the draft, each remaining marker is removed and its exact corresponding image payload is attached. Unique IDs ensure that deleting one of several markers cannot accidentally attach a different image. Remove a marker before submitting to discard that pending image; discarded clipboard images are not added to the recent cache.
 
 #### Paste from recent images
 
@@ -93,7 +126,7 @@ Example entry:
 01. Screenshot 2026-03-02 142233.png • 2m ago • 412 KB • C:\Users\...\Pictures\Screenshots\...
 ```
 
-Selecting an entry queues that image for your next message.
+Selecting an entry opens the same UI-only **NOT SENT** confirmation. The image is queued only after you press **Enter**; press **Escape** to cancel.
 
 ### Keyboard shortcuts
 
@@ -102,7 +135,7 @@ Selecting an entry queues that image for your next message.
 | Windows | `Ctrl+Alt+V`; `Alt+V` when Pi's built-in `app.clipboard.pasteImage` shortcut is disabled or rebound |
 | Linux / macOS | `Alt+V`, `Ctrl+Alt+V`; `Ctrl+V` when Pi's built-in `app.clipboard.pasteImage` shortcut is disabled or rebound |
 
-Pi's built-in image paste shortcut is not overridden by default. To keep the previous primary shortcut behavior without startup conflict warnings, disable the built-in binding manually in `~/.pi/agent/keybindings.json`:
+Pi's built-in image paste shortcut is not overridden by default. Images added through that built-in path still receive the UI-only confirmation when the draft is submitted. For the stronger immediate-preview flow on the primary shortcut, disable the built-in binding so `pi-image-tools` can register it in `~/.pi/agent/keybindings.json`:
 
 ```json
 {
@@ -117,8 +150,10 @@ Pi's built-in image paste shortcut is not overridden by default. To keep the pre
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `PI_IMAGE_TOOLS_RECENT_DIRS` | Semicolon-separated directories to search for recent images | Platform defaults listed below |
-| `PI_IMAGE_TOOLS_RECENT_CACHE_DIR` | Custom cache directory for clipboard-pasted images | OS temp dir + `pi-image-tools/recent-cache` |
-| `PI_IMAGE_TOOLS_MAX_IMAGE_BYTES` | Maximum accepted image payload size before attachment, recent-cache writes, and preview conversion | `20971520` (20 MB) |
+| `PI_IMAGE_TOOLS_RECENT_CACHE_DIR` | Custom cache directory for submitted clipboard images | OS temp dir + `pi-image-tools/recent-cache` |
+| `PI_IMAGE_TOOLS_RECENT_CACHE_ENABLED` | Set to `0`, `false`, `no`, or `off` to disable clipboard-image caching | Enabled |
+| `PI_IMAGE_TOOLS_RECENT_CACHE_MAX_AGE_HOURS` | Maximum age for extension-owned cached images | `24` |
+| `PI_IMAGE_TOOLS_MAX_IMAGE_BYTES` | Maximum accepted image payload size before attachment, recent-cache writes, or external conversion | `20971520` (20 MB) |
 
 Example:
 
@@ -167,7 +202,7 @@ Debug logging is disabled by default. Set `debug` to `true` to append debug even
 }
 ```
 
-When `debug` is `false` or omitted, no debug log file is opened or written.
+When `debug` is `false` or omitted, no debug log file is opened or written. When enabled, the debug directory uses mode `0700`, the log uses `0600`, and secret-like fields are redacted.
 
 #### Custom shortcuts
 
@@ -255,17 +290,22 @@ Supported image formats:
 
 ## Rendering details
 
-### Inline user preview
+### Pre-send confirmation and submitted-image preview
 
-When you queue one or more images, the extension renders an inline preview inside the user message area.
+Clipboard and recent-image actions first open a temporary confirmation component. Its preview bytes remain in process memory only: the component does not create a Pi message, session entry, or LLM-context item. If the terminal cannot render a visual preview, the attachment fails closed.
+
+After submission, the extension renders previews inside the user-message area.
 
 Preview behavior:
-- up to **3 images** are previewed per message
+- visual confirmation accepts at most **3 images** per submission and fails closed unless every image can render
+- up to **3 submitted images** are previewed per message
+- native TUI image rendering is used when Pi reports direct image-protocol support
+- inside tmux on macOS, Sixel is used only when the attached tmux client advertises `sixel` and `magick` or `convert` reports Sixel write support
+- unverified WezTerm/iTerm2 tmux passthrough is not used: if neither native rendering nor the verified Sixel path is available, confirmation fails closed
 - Sixel rendering is attempted on Windows when the PowerShell `Sixel` module is already installed and on Linux when `img2sixel` is available on `PATH`
-- no PowerShell modules or Linux packages are installed automatically at runtime
-- native TUI image rendering is used as the fallback
-- image payloads over `PI_IMAGE_TOOLS_MAX_IMAGE_BYTES` are rejected before attachment, recent-cache writes, or Sixel conversion
-- inline width fitting now preserves Sixel, Kitty, and iTerm image protocol rows instead of truncating them like plain text
+- no PowerShell modules, Linux packages, or ImageMagick builds are installed automatically at runtime
+- image payloads over `PI_IMAGE_TOOLS_MAX_IMAGE_BYTES` are rejected before external conversion, attachment, or cache writes
+- inline width fitting preserves Sixel, Kitty, and iTerm image protocol rows instead of truncating them like plain text
 
 ### Clipboard readers
 
@@ -285,6 +325,20 @@ Preview behavior:
 
 If a platform-specific reader exists but no image is currently on the clipboard, the command returns a normal “No image found in clipboard” message. If no usable reader exists at all, the extension surfaces a setup-oriented error.
 
+## Security and privacy model
+
+- The extension performs no network requests. Images leave the machine only when Pi submits the resulting user message to the selected model provider.
+- Interactive images attached through Pi's built-in paste path are also intercepted for visual confirmation before the agent turn starts.
+- Clipboard reads happen only after an explicit command or registered shortcut.
+- Encoded input length is bounded before base64 normalization; base64 structure, decoded image size, and raster signatures are then validated before attachment or preview, including user images replayed from session data.
+- External preview conversion uses allowlisted executables without a shell, fixed arguments, time/output/resource limits, and a mode-`0600` input file in a private temporary directory that is removed after conversion.
+- Converter output must normalize to exactly one printable 7-bit Sixel DCS payload; embedded terminal controls are rejected.
+- Terminal-facing filenames, paths, and error messages have control characters replaced before rendering.
+- Terminal image sequences are generated only in the current process; the extension does not register a serialized custom-message renderer that could replay terminal control data from session files.
+- Clipboard images enter the recent cache only when their draft marker is submitted, not when they are merely previewed.
+- Cache directories use mode `0700`, cache files use `0600`, and extension-owned files older than 24 hours are pruned on the next cache read or write by default.
+- The package has no install lifecycle hook. Runtime dependencies are installed through normal package-manager resolution.
+
 ## Project structure
 
 ```text
@@ -293,16 +347,19 @@ pi-image-tools/
 ├── src/
 │   ├── index.ts                # Extension bootstrap and message flow
 │   ├── commands.ts             # /paste-image command registration
+│   ├── draft-image-confirmation.ts # UI-only pre-send image confirmation
 │   ├── clipboard.ts            # Cross-platform clipboard image reading
 │   ├── config.ts               # Runtime config loading and validation
 │   ├── debug-logger.ts         # File-based debug logging
 │   ├── errors.ts               # Shared error normalization
 │   ├── image-mime.ts           # Shared image MIME and extension mapping
+│   ├── imagemagick-limits.ts   # Shared external-converter resource limits
 │   ├── image-size.ts           # Shared image byte-size limits
 │   ├── recent-images.ts        # Recent image discovery and cache management
 │   ├── image-preview.ts        # Preview building and Sixel/native rendering
 │   ├── inline-user-preview.ts  # Inline preview patching for user messages
 │   ├── keybindings.ts          # Keyboard shortcut registration
+│   ├── pending-images.ts       # Unique marker IDs and draft-to-payload resolution
 │   ├── powershell.ts           # Shared PowerShell command runner
 │   ├── sixel-protocol.ts       # Sixel protocol normalization and render lines
 │   ├── terminal-image-width.ts # Terminal image width settings resolution
@@ -319,11 +376,21 @@ pi-image-tools/
 | Linux clipboard paste fails | Make sure you are in a graphical session and install `wl-clipboard` or `xclip` |
 | Recent picker is empty | Add directories via `PI_IMAGE_TOOLS_RECENT_DIRS` or paste images from clipboard first so they enter the recent cache |
 | `/paste-image recent` says it requires interactive mode | Run Pi in interactive TUI mode |
-| Sixel preview warning appears | On Linux, install `img2sixel` (for example from `libsixel-bin`); on Windows, install the PowerShell `Sixel` module and restart Pi |
+| `Alt+V` does nothing on macOS | Option/Alt is probably acting as a compose key. Use the recommended `Ctrl+V` setup near the top of this README; `/paste-image` is the fallback. |
+| `Ctrl+V` uses Pi's built-in paste instead of this extension | Disable `app.clipboard.pasteImage` in Pi's `keybindings.json`, then restart Pi or reload extensions. |
+| Sixel preview warning appears | On macOS/tmux, verify tmux advertises Sixel and ImageMagick can write Sixel; on Linux, install `img2sixel`; on Windows, install the PowerShell `Sixel` module. |
+| Preview is rejected inside tmux | The extension could not prove that a visual preview would render. Do not rely on passthrough alone; satisfy the Sixel checks below or run Pi directly in an image-capable terminal. |
 
-Manual Sixel installation examples:
+Sixel checks and installation examples:
 
 ```bash
+# macOS/tmux: both commands must report Sixel support
+tmux display-message -p '#{client_termfeatures}'
+magick -list format | grep -i SIXEL
+
+# Install ImageMagick on macOS when needed
+brew install imagemagick
+
 # Debian/Ubuntu
 sudo apt install libsixel-bin
 ```
@@ -344,6 +411,12 @@ npm run test
 # Full verification
 npm run check
 ```
+
+### Dependency audit scope
+
+Pi is a peer dependency for extension consumers and a development dependency here for compatibility tests. Pi 0.83's published npm shrinkwrap pins `brace-expansion@5.0.7`, which is covered by [GHSA-mh99-v99m-4gvg](https://github.com/advisories/GHSA-mh99-v99m-4gvg). npm intentionally does not let a consuming project override a dependency's shrinkwrap, so a full development-tree `npm audit` reports that Pi-owned advisory.
+
+The extension does not package Pi or its development dependencies. Until Pi publishes a corrected shrinkwrap, use `npm audit --omit=dev` as the production-package gate and report the full-audit exception explicitly in reviews. Do not add an install lifecycle hook or rewrite generated lock data to conceal the upstream finding.
 
 ## Related Pi Extensions
 
