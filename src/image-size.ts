@@ -1,5 +1,6 @@
 export const IMAGE_TOOLS_MAX_IMAGE_BYTES_ENV_VAR = "PI_IMAGE_TOOLS_MAX_IMAGE_BYTES";
 export const DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_BASE64_METADATA_OR_WHITESPACE_CHARS = 1_024;
 
 function parseMaxImageBytes(environment: NodeJS.ProcessEnv): number {
   const rawValue = environment[IMAGE_TOOLS_MAX_IMAGE_BYTES_ENV_VAR]?.trim();
@@ -51,12 +52,56 @@ export function assertImageWithinByteLimit(
   }
 }
 
+export function assertBase64InputWithinByteLimit(
+  base64Data: string,
+  label: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): void {
+  const maxImageBytes = getMaxImageBytes(environment);
+  const maxEncodedDataChars = Math.ceil(maxImageBytes / 3) * 4;
+  const maxInputChars = maxEncodedDataChars + MAX_BASE64_METADATA_OR_WHITESPACE_CHARS;
+  if (base64Data.length > maxInputChars) {
+    throw new Error(
+      `${label} encoded payload is too large to normalize safely. The pi-image-tools decoded-image limit is ${formatByteLimit(maxImageBytes)}.`,
+    );
+  }
+}
+
+export function normalizeBase64Data(base64Data: string): string {
+  let normalized = base64Data.trim();
+  if (/^data:/i.test(normalized)) {
+    const commaIndex = normalized.indexOf(",");
+    const metadata = commaIndex >= 0 ? normalized.slice(5, commaIndex) : "";
+    if (commaIndex < 0 || !/;base64$/i.test(metadata.trim())) {
+      throw new Error("Image payload must contain valid base64 data.");
+    }
+    normalized = normalized.slice(commaIndex + 1);
+  }
+
+  return normalized.replace(/\s/g, "");
+}
+
 export function getBase64DecodedByteLength(base64Data: string): number {
-  const normalized = base64Data.trim().replace(/^data:[^,]*,/, "").replace(/\s/g, "");
+  const normalized = normalizeBase64Data(base64Data);
   if (normalized.length === 0) {
     return 0;
   }
 
-  return Buffer.from(normalized, "base64").length;
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) {
+    throw new Error("Image payload must contain valid base64 data.");
+  }
+
+  const paddingLength = normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0;
+  const dataLength = normalized.length - paddingLength;
+  const remainder = dataLength % 4;
+  const hasValidPadding =
+    paddingLength === 0
+      ? remainder !== 1
+      : normalized.length % 4 === 0 && remainder === 4 - paddingLength;
+  if (!hasValidPadding) {
+    throw new Error("Image payload must contain valid base64 data.");
+  }
+
+  return Math.floor((dataLength * 3) / 4);
 }
 

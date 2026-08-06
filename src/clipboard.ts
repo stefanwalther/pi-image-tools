@@ -1,4 +1,5 @@
 import { hasGraphicalSession, isWaylandSession } from "./shell-environment.js";
+import { assertImageWithinByteLimit } from "./image-size.js";
 import { transcodeToSupportedFormat, type TranscodeOptions } from "./image-transcode.js";
 import { NativeModuleProvider } from "./providers/native-module.js";
 import { OsascriptPngfProvider } from "./providers/mac-osascript-pngf.js";
@@ -86,9 +87,16 @@ export async function readClipboardImage(options?: {
   const registry = options?.registry ?? buildDefaultClipboardProviderRegistry(platform, environment);
   const result = await registry.read({ platform, environment });
   if (result.image) {
-    // Providers (notably wl-paste under WSLg) may return formats like
-    // image/bmp that model providers reject. Normalize to PNG when needed.
-    return transcodeToSupportedFormat(result.image, { platform, ...options?.transcode });
+    // Reject oversized clipboard payloads before invoking any external decoder
+    // or converter. Providers (notably wl-paste under WSLg) may return formats
+    // like image/bmp that model providers reject; normalize those only after
+    // the input has passed the byte limit.
+    assertImageWithinByteLimit(result.image.bytes.length, "Clipboard image", environment);
+    return transcodeToSupportedFormat(result.image, {
+      ...options?.transcode,
+      platform,
+      environment,
+    });
   }
 
   if (result.attempts.some((attempt) => attempt.available)) {

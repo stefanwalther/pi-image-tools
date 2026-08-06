@@ -7,6 +7,7 @@ import {
   calculateImageRows,
   Container,
   getCapabilities,
+  getCellDimensions,
   getImageDimensions,
   Image,
   Spacer,
@@ -14,26 +15,31 @@ import {
   type Component,
 } from "@earendil-works/pi-tui";
 
-import { isRecord } from "./config.js";
 import type { DebugLogger } from "./debug-logger.js";
-import { getErrorMessage } from "./errors.js";
-import { getBase64DecodedByteLength, assertImageWithinByteLimit } from "./image-size.js";
-import { mimeTypeToExtension } from "./image-mime.js";
+import { getErrorMessage, sanitizeTerminalText } from "./errors.js";
+import { IMAGEMAGICK_RESOURCE_LIMIT_ARGS } from "./imagemagick-limits.js";
+import {
+  assertBase64InputWithinByteLimit,
+  assertImageWithinByteLimit,
+  getBase64DecodedByteLength,
+  normalizeBase64Data,
+} from "./image-size.js";
+import { assertImageBytesMatchMimeType, mimeTypeToExtension } from "./image-mime.js";
 import { logPreviewEvent, logPreviewHandlerError } from "./preview-logging.js";
 import { runBufferedCommand, runPowerShellCommandAsync, type BufferedCommandResult, type PowerShellCommandResult, type RunPowerShellCommandOptions } from "./powershell.js";
 import { buildSixelRenderLines, ensureCompleteSixelSequence } from "./sixel-protocol.js";
 import {
-  DEFAULT_TERMINAL_IMAGE_WIDTH_CELLS,
   type TerminalImageWidthOptions,
   resolveTerminalImageWidthCells,
 } from "./terminal-image-width.js";
 
-export const IMAGE_PREVIEW_CUSTOM_TYPE = "pi-image-tools-preview";
-const MAX_IMAGES_PER_MESSAGE = 3;
+export const MAX_IMAGES_PER_PREVIEW = 3;
 const POWER_SHELL_TIMEOUT_MS = 120_000;
 const POWER_SHELL_MAX_BUFFER_BYTES = 128 * 1024 * 1024;
-const LINUX_SIXEL_TIMEOUT_MS = 120_000;
-const LINUX_SIXEL_MAX_BUFFER_BYTES = 128 * 1024 * 1024;
+const SIXEL_PROCESS_TIMEOUT_MS = 120_000;
+const SIXEL_PROCESS_MAX_BUFFER_BYTES = 128 * 1024 * 1024;
+const SIXEL_DETECTION_TIMEOUT_MS = 15_000;
+const SIXEL_DETECTION_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 const FORCE_SIXEL_ENV_VAR = "PI_IMAGE_TOOLS_FORCE_SIXEL";
 const DISABLE_SIXEL_ENV_VAR = "PI_IMAGE_TOOLS_DISABLE_SIXEL";
 
@@ -43,7 +49,11 @@ export type ImagePayload = {
   mimeType: string;
 };
 
-type SixelConverter = "powershell-sixel" | "img2sixel";
+type SixelConverter =
+  | "powershell-sixel"
+  | "img2sixel"
+  | "imagemagick-magick"
+  | "imagemagick-convert";
 type SixelProcessRunner = (
   command: string,
   args: readonly string[],
@@ -73,15 +83,11 @@ export type ImagePreviewItem = {
   warning?: string;
 };
 
-export type ImagePreviewDetails = {
-  items: ImagePreviewItem[];
-};
-
-interface ThemeLike {
+export interface ImagePreviewTheme {
   fg(color: string, text: string): string;
 }
 
-class SixelImageComponent implements Component {
+class TerminalSequenceImageComponent implements Component {
   constructor(
     private readonly sequence: string,
     private readonly rows: number,
@@ -95,7 +101,7 @@ class SixelImageComponent implements Component {
 }
 
 function normalizeText(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
+  return typeof value === "string" ? sanitizeTerminalText(value).trim() : "";
 }
 
 function normalizeEnvValue(value: string | undefined): string {
@@ -115,12 +121,16 @@ function shouldAttemptSixelRendering(
     return false;
   }
 
-  if (platform !== "win32" && platform !== "linux") {
+  if (platform !== "win32" && platform !== "linux" && platform !== "darwin") {
     return false;
   }
 
   if (isTruthyEnvFlag(environment[FORCE_SIXEL_ENV_VAR])) {
     return true;
+  }
+
+  if (platform === "darwin" && !environment.TMUX) {
+    return false;
   }
 
   return !getCapabilities().images;
@@ -238,14 +248,118 @@ async function ensureLinuxSixelConverterAvailable(
   return state;
 }
 
+async function ensureDarwinSixelConverterAvailable(
+  environment: NodeJS.ProcessEnv,
+  forceRefresh = false,
+  processRunner: SixelProcessRunner = runBufferedCommand,
+): Promise<SixelAvailability> {
+  const useCache = processRunner === runBufferedCommand;
+  const state = resolveSixelAvailabilityState(forceRefresh, useCache);
+
+  if (shouldShortCircuitSixelCheck(state, forceRefresh)) {
+    return state;
+  }
+
+  state.checked = true;
+  if (!environment.TMUX) {
+    state.available = false;
+    state.converter = undefined;
+    state.version = undefined;
+    state.reason = "The macOS Sixel fallback is enabled only when Pi runs inside tmux.";
+    return state;
+  }
+
+  const tmuxResult = await processRunner(
+    "tmux",
+    ["display-message", "-p", "#{client_termfeatures}"],
+    {
+      timeout: SIXEL_DETECTION_TIMEOUT_MS,
+      maxBuffer: SIXEL_DETECTION_MAX_BUFFER_BYTES,
+    },
+  );
+  if (tmuxResult.error || tmuxResult.status !== 0) {
+    state.available = false;
+    state.converter = undefined;
+    state.version = undefined;
+    state.reason = tmuxResult.error
+      ? `Could not verify tmux Sixel support: ${getErrorMessage(tmuxResult.error)}`
+      : normalizeText(tmuxResult.stderr.toString("utf8")) ||
+        "Could not verify tmux Sixel support.";
+    return state;
+  }
+
+  const tmuxFeatures = normalizeText(tmuxResult.stdout.toString("utf8"))
+    .split(",")
+    .map((feature) => feature.trim().toLowerCase());
+  if (!tmuxFeatures.includes("sixel")) {
+    state.available = false;
+    state.converter = undefined;
+    state.version = undefined;
+    state.reason = "The attached tmux client does not advertise Sixel support.";
+    return state;
+  }
+
+  const failures: string[] = [];
+  const candidates = [
+    ["magick", "imagemagick-magick"],
+    ["convert", "imagemagick-convert"],
+  ] as const;
+  for (const [command, converter] of candidates) {
+    const result = await processRunner(command, ["-list", "format"], {
+      timeout: SIXEL_DETECTION_TIMEOUT_MS,
+      maxBuffer: SIXEL_DETECTION_MAX_BUFFER_BYTES,
+    });
+    if (result.error) {
+      if (!isErrnoLike(result.error, "ENOENT")) {
+        failures.push(`${command}: ${getErrorMessage(result.error)}`);
+      }
+      continue;
+    }
+    if (result.status !== 0) {
+      const detail =
+        normalizeText(result.stderr.toString("utf8")) ||
+        normalizeText(result.stdout.toString("utf8"));
+      failures.push(`${command}: ${detail || `exited with status ${result.status}`}`);
+      continue;
+    }
+
+    const hasSixelWriter = result.stdout
+      .toString("utf8")
+      .split(/\r?\n/)
+      .some((line) => /\bSIXEL\b/i.test(line) && /\brw[-+]?(?:\s|$)/i.test(line));
+    if (!hasSixelWriter) {
+      failures.push(`${command}: this ImageMagick build has no Sixel writer`);
+      continue;
+    }
+
+    state.available = true;
+    state.converter = converter;
+    state.version = command;
+    state.reason = undefined;
+    return state;
+  }
+
+  state.available = false;
+  state.converter = undefined;
+  state.version = undefined;
+  state.reason =
+    "ImageMagick with Sixel write support is unavailable." +
+    (failures.length > 0 ? ` ${failures.join("; ")}` : "");
+  return state;
+}
+
 function ensureSixelConverterAvailable(
   forceRefresh = false,
   platform: NodeJS.Platform = process.platform,
   processRunner: SixelProcessRunner = runBufferedCommand,
   powerShellRunner: SixelPowerShellRunner = runPowerShellCommandAsync,
+  environment: NodeJS.ProcessEnv = process.env,
 ): Promise<SixelAvailability> {
   if (platform === "linux") {
     return ensureLinuxSixelConverterAvailable(forceRefresh, processRunner);
+  }
+  if (platform === "darwin") {
+    return ensureDarwinSixelConverterAvailable(environment, forceRefresh, processRunner);
   }
 
   return ensureSixelModuleAvailable(forceRefresh, powerShellRunner);
@@ -259,49 +373,94 @@ function escapePowerShellSingleQuoted(value: string): string {
   return value.replace(/'/g, "''");
 }
 
+function normalizeSixelProcessResult(
+  result: BufferedCommandResult,
+): { sequence?: string; error?: string } {
+  if (result.error) {
+    return { error: `Sixel conversion failed: ${getErrorMessage(result.error)}` };
+  }
+
+  if (result.status !== 0) {
+    const detail =
+      normalizeText(result.stderr.toString("utf8")) ||
+      normalizeText(result.stdout.toString("utf8"));
+    return {
+      error: detail
+        ? `Sixel conversion failed: ${detail}`
+        : "Sixel conversion failed for an unknown reason.",
+    };
+  }
+
+  const normalized = ensureCompleteSixelSequence(result.stdout.toString("utf8"));
+  return normalized
+    ? { sequence: normalized }
+    : { error: "Sixel conversion produced empty output." };
+}
+
 async function convertImageToSixelSequence(
   image: ImagePayload,
   converter: SixelConverter,
+  maxWidthCells: number,
   processRunner: SixelProcessRunner = runBufferedCommand,
   powerShellRunner: SixelPowerShellRunner = runPowerShellCommandAsync,
 ): Promise<{ sequence?: string; error?: string }> {
   const tempBaseDir = mkdtempSync(join(tmpdir(), "pi-image-tools-image-"));
-  const imagePath = join(tempBaseDir, `preview.${mimeTypeToExtension(image.mimeType)}`);
 
   try {
-    assertImageWithinByteLimit(getBase64DecodedByteLength(image.data), "Preview image");
-    const bytes = Buffer.from(image.data, "base64");
+    const normalizedData = normalizeBase64Data(image.data);
+    assertImageWithinByteLimit(getBase64DecodedByteLength(normalizedData), "Preview image");
+    const bytes = Buffer.from(normalizedData, "base64");
     if (bytes.length === 0) {
       return { error: "Image conversion failed: clipboard payload was empty." };
     }
 
-    writeFileSync(imagePath, bytes);
+    const canonicalMimeType = assertImageBytesMatchMimeType(
+      bytes,
+      image.mimeType,
+      "Preview image",
+    );
+    const imagePath = join(
+      tempBaseDir,
+      `preview.${mimeTypeToExtension(canonicalMimeType)}`,
+    );
+    writeFileSync(imagePath, bytes, { flag: "wx", mode: 0o600 });
 
     if (converter === "img2sixel") {
       const result = await processRunner("img2sixel", [imagePath], {
-        timeout: LINUX_SIXEL_TIMEOUT_MS,
-        maxBuffer: LINUX_SIXEL_MAX_BUFFER_BYTES,
+        timeout: SIXEL_PROCESS_TIMEOUT_MS,
+        maxBuffer: SIXEL_PROCESS_MAX_BUFFER_BYTES,
       });
+      return normalizeSixelProcessResult(result);
+    }
 
-      if (result.error) {
-        return { error: `Sixel conversion failed: ${getErrorMessage(result.error)}` };
-      }
-
-      if (result.status !== 0) {
-        const detail = normalizeText(result.stderr.toString("utf8")) || normalizeText(result.stdout.toString("utf8"));
-        return {
-          error: detail
-            ? `Sixel conversion failed: ${detail}`
-            : "Sixel conversion failed for an unknown reason.",
-        };
-      }
-
-      const normalized = ensureCompleteSixelSequence(result.stdout.toString("utf8"));
-      if (!normalized) {
-        return { error: "Sixel conversion produced empty output." };
-      }
-
-      return { sequence: normalized };
+    if (
+      converter === "imagemagick-magick" ||
+      converter === "imagemagick-convert"
+    ) {
+      const command = converter === "imagemagick-magick" ? "magick" : "convert";
+      const cellDimensions = getCellDimensions();
+      const targetWidthPixels = Math.max(
+        1,
+        Math.min(4096, Math.round(maxWidthCells * Math.max(1, cellDimensions.widthPx))),
+      );
+      const targetHeightPixels = Math.max(
+        1,
+        Math.min(4096, Math.round(80 * Math.max(1, cellDimensions.heightPx))),
+      );
+      const result = await processRunner(
+        command,
+        [
+          ...IMAGEMAGICK_RESOURCE_LIMIT_ARGS,
+          imagePath,
+          "-resize", `${targetWidthPixels}x${targetHeightPixels}>`,
+          "sixel:-",
+        ],
+        {
+          timeout: SIXEL_PROCESS_TIMEOUT_MS,
+          maxBuffer: SIXEL_PROCESS_MAX_BUFFER_BYTES,
+        },
+      );
+      return normalizeSixelProcessResult(result);
     }
 
     const escapedPath = escapePowerShellSingleQuoted(imagePath);
@@ -357,6 +516,19 @@ Write-Output $rendered
   }
 }
 
+function validateImagePayload(
+  image: ImagePayload,
+  environment: NodeJS.ProcessEnv,
+): ImagePayload {
+  assertBase64InputWithinByteLimit(image.data, "Preview image", environment);
+  const normalizedData = normalizeBase64Data(image.data);
+  const decodedByteLength = getBase64DecodedByteLength(normalizedData);
+  assertImageWithinByteLimit(decodedByteLength, "Preview image", environment);
+  const bytes = Buffer.from(normalizedData, "base64");
+  const mimeType = assertImageBytesMatchMimeType(bytes, image.mimeType, "Preview image");
+  return { type: "image", data: normalizedData, mimeType };
+}
+
 function estimateImageRows(image: ImagePayload, maxWidthCells: number): number {
   const dimensions = getImageDimensions(image.data, image.mimeType);
   if (!dimensions) {
@@ -364,64 +536,6 @@ function estimateImageRows(image: ImagePayload, maxWidthCells: number): number {
   }
 
   return Math.max(1, Math.min(calculateImageRows(dimensions, maxWidthCells), 80));
-}
-
-function parseImagePreviewDetails(value: unknown): ImagePreviewDetails | null {
-  if (!isRecord(value)) {
-    return null;
-  }
-
-  const itemsRaw = value.items;
-  if (!Array.isArray(itemsRaw)) {
-    return null;
-  }
-
-  const items: ImagePreviewItem[] = [];
-  for (const raw of itemsRaw) {
-    if (!isRecord(raw)) {
-      continue;
-    }
-
-    const itemRecord = raw;
-    const protocol = itemRecord.protocol === "sixel" ? "sixel" : "native";
-    const mimeType = typeof itemRecord.mimeType === "string" ? itemRecord.mimeType : "image/png";
-    const rows =
-      typeof itemRecord.rows === "number" && Number.isFinite(itemRecord.rows)
-        ? Math.max(1, Math.min(Math.trunc(itemRecord.rows), 80))
-        : 12;
-    const maxWidthCells =
-      typeof itemRecord.maxWidthCells === "number" && Number.isFinite(itemRecord.maxWidthCells)
-        ? Math.max(4, Math.min(Math.trunc(itemRecord.maxWidthCells), 240))
-        : DEFAULT_TERMINAL_IMAGE_WIDTH_CELLS;
-    const sixelSequence =
-      typeof itemRecord.sixelSequence === "string" ? itemRecord.sixelSequence : undefined;
-    const data = typeof itemRecord.data === "string" ? itemRecord.data : undefined;
-    const warning = typeof itemRecord.warning === "string" ? itemRecord.warning : undefined;
-
-    if (protocol === "sixel" && !sixelSequence) {
-      continue;
-    }
-
-    if (protocol === "native" && !data) {
-      continue;
-    }
-
-    items.push({
-      protocol,
-      mimeType,
-      rows,
-      maxWidthCells,
-      sixelSequence,
-      data,
-      warning,
-    });
-  }
-
-  if (items.length === 0) {
-    return null;
-  }
-
-  return { items };
 }
 
 export type BuildPreviewItemsOptions = TerminalImageWidthOptions & {
@@ -436,7 +550,10 @@ export async function buildPreviewItems(
   images: readonly ImagePayload[],
   options: BuildPreviewItemsOptions = {},
 ): Promise<ImagePreviewItem[]> {
-  const selectedImages = images.slice(0, MAX_IMAGES_PER_MESSAGE);
+  const environment = options.environment ?? process.env;
+  const selectedImages = images
+    .slice(0, MAX_IMAGES_PER_PREVIEW)
+    .map((image) => validateImagePayload(image, environment));
   if (selectedImages.length === 0) {
     return [];
   }
@@ -445,9 +562,15 @@ export async function buildPreviewItems(
   const platform = options.platform ?? process.platform;
   const processRunner = options.sixelProcessRunner ?? runBufferedCommand;
   const powerShellRunner = options.sixelPowerShellRunner ?? runPowerShellCommandAsync;
-  const attemptSixel = shouldAttemptSixelRendering(options.environment, platform);
+  const attemptSixel = shouldAttemptSixelRendering(environment, platform);
   const sixelState = attemptSixel
-    ? await ensureSixelConverterAvailable(false, platform, processRunner, powerShellRunner)
+    ? await ensureSixelConverterAvailable(
+        false,
+        platform,
+        processRunner,
+        powerShellRunner,
+        environment,
+      )
     : undefined;
 
   logPreviewEvent(options.logger, "image-preview.sixel.detected", {
@@ -463,7 +586,13 @@ export async function buildPreviewItems(
     const rows = estimateImageRows(image, maxWidthCells);
 
     if (attemptSixel && sixelState?.available && sixelState.converter) {
-      const conversion = await convertImageToSixelSequence(image, sixelState.converter, processRunner, powerShellRunner);
+      const conversion = await convertImageToSixelSequence(
+        image,
+        sixelState.converter,
+        maxWidthCells,
+        processRunner,
+        powerShellRunner,
+      );
       if (conversion.sequence) {
         logPreviewEvent(options.logger, "image-preview.sixel.converted", {
           converter: sixelState.converter,
@@ -514,6 +643,58 @@ export async function buildPreviewItems(
   return items;
 }
 
+export function previewItemsCanRenderVisually(items: readonly ImagePreviewItem[]): boolean {
+  if (items.length === 0) {
+    return false;
+  }
+
+  const nativeImagesAvailable = Boolean(getCapabilities().images);
+  return items.every((item) =>
+    (item.protocol === "sixel" && Boolean(item.sixelSequence)) ||
+    (item.protocol === "native" && nativeImagesAvailable && Boolean(item.data))
+  );
+}
+
+export function createImagePreviewComponent(
+  items: readonly ImagePreviewItem[],
+  theme: ImagePreviewTheme,
+  label = "pasted image preview",
+): Component {
+  const container = new Container();
+  const imageCount = items.length;
+  const imageLabel = imageCount === 1 ? "image" : "images";
+
+  container.addChild(new Spacer(1));
+  container.addChild(new Text(theme.fg("muted", `↳ ${label} · ${imageCount} ${imageLabel}`), 0, 0));
+
+  for (const item of items) {
+    container.addChild(new Spacer(1));
+
+    if (item.protocol === "sixel" && item.sixelSequence) {
+      container.addChild(new TerminalSequenceImageComponent(item.sixelSequence, item.rows));
+    } else if (item.data) {
+      container.addChild(
+        new Image(
+          item.data,
+          item.mimeType,
+          {
+            fallbackColor: (text: string) => theme.fg("toolOutput", text),
+          },
+          {
+            maxWidthCells: item.maxWidthCells,
+          },
+        ),
+      );
+    }
+
+    if (item.warning) {
+      container.addChild(new Text(theme.fg("warning", item.warning), 0, 0));
+    }
+  }
+
+  return container;
+}
+
 export interface RegisterImagePreviewDisplayOptions {
   logger?: DebugLogger;
 }
@@ -523,51 +704,6 @@ export function registerImagePreviewDisplay(
   options: RegisterImagePreviewDisplayOptions = {},
 ): void {
   let warnedSixelSetup = false;
-
-  pi.registerMessageRenderer<ImagePreviewDetails>(
-    IMAGE_PREVIEW_CUSTOM_TYPE,
-    (message, _options, theme) => {
-      const details = parseImagePreviewDetails(message.details);
-      if (!details) {
-        return undefined;
-      }
-
-      const uiTheme = theme as unknown as ThemeLike;
-      const container = new Container();
-      const imageCount = details.items.length;
-      const imageLabel = imageCount === 1 ? "image" : "images";
-
-      container.addChild(new Spacer(1));
-      container.addChild(new Text(uiTheme.fg("muted", `↳ pasted ${imageLabel} preview`), 0, 0));
-
-      for (const item of details.items) {
-        container.addChild(new Spacer(1));
-
-        if (item.protocol === "sixel" && item.sixelSequence) {
-          container.addChild(new SixelImageComponent(item.sixelSequence, item.rows));
-        } else if (item.data) {
-          container.addChild(
-            new Image(
-              item.data,
-              item.mimeType,
-              {
-                fallbackColor: (text: string) => uiTheme.fg("toolOutput", text),
-              },
-              {
-                maxWidthCells: item.maxWidthCells,
-              },
-            ),
-          );
-        }
-
-        if (item.warning) {
-          container.addChild(new Text(uiTheme.fg("warning", item.warning), 0, 0));
-        }
-      }
-
-      return container;
-    },
-  );
 
   pi.on("session_start", async (_event, ctx) => {
     try {

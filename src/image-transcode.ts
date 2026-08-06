@@ -1,6 +1,8 @@
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 
-import { normalizeMimeType } from "./image-mime.js";
+import { IMAGEMAGICK_RESOURCE_LIMIT_ARGS } from "./imagemagick-limits.js";
+import { assertImageBytesMatchMimeType } from "./image-mime.js";
+import { assertImageWithinByteLimit } from "./image-size.js";
 import type { ClipboardImage } from "./types.js";
 
 const DEFAULT_PRIMARY_TRANSCODE_TOOL = "magick";
@@ -36,20 +38,6 @@ export const MODEL_PROVIDER_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
   "image/jpeg",
   "image/gif",
   "image/webp",
-]);
-
-/**
- * Aliases and legacy MIME spellings that providers or clipboard sources may
- * emit. Canonicalization keeps supported formats on the fast path and gives
- * ImageMagick stable input format names for formats that need transcoding.
- */
-const MIME_ALIASES: ReadonlyMap<string, string> = new Map([
-  ["image/jpg", "image/jpeg"],
-  ["image/pjpeg", "image/jpeg"],
-  ["image/x-png", "image/png"],
-  ["image/x-bmp", "image/bmp"],
-  ["image/x-ms-bmp", "image/bmp"],
-  ["image/tif", "image/tiff"],
 ]);
 
 const IMAGE_MAGICK_INPUT_FORMAT_BY_MIME_TYPE: ReadonlyMap<string, string> = new Map([
@@ -105,11 +93,6 @@ function isMissingCommandError(error: Error): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
-function canonicalizeMimeType(mimeType: string): string {
-  const normalized = normalizeMimeType(mimeType);
-  return MIME_ALIASES.get(normalized) ?? normalized;
-}
-
 export interface TranscodeRunner {
   (
     command: string,
@@ -133,6 +116,8 @@ export interface TranscodeOptions {
   tools?: readonly string[];
   /** Platform used to choose safe default ImageMagick executable fallbacks. */
   platform?: NodeJS.Platform;
+  /** Environment used for the configured image byte limit. */
+  environment?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -152,7 +137,13 @@ export function transcodeToSupportedFormat(
   image: ClipboardImage,
   options: TranscodeOptions = {},
 ): ClipboardImage {
-  const canonicalMimeType = canonicalizeMimeType(image.mimeType);
+  const environment = options.environment ?? process.env;
+  assertImageWithinByteLimit(image.bytes.length, "Clipboard image", environment);
+  const canonicalMimeType = assertImageBytesMatchMimeType(
+    image.bytes,
+    image.mimeType,
+    "Clipboard image",
+  );
 
   if (MODEL_PROVIDER_IMAGE_MIME_TYPES.has(canonicalMimeType)) {
     // Fast path: bytes are already in a provider-accepted format.
@@ -175,7 +166,11 @@ export function transcodeToSupportedFormat(
     if (!isAllowedTranscodeTool(tool)) {
       throw new Error(`Transcode tool "${tool}" is not an allowed ImageMagick executable. Allowed tools: ${describeTranscodeTools([...ALLOWED_TRANSCODE_TOOLS])}.`);
     }
-    const result = runner(tool, [inputSpec, "png:-"], image.bytes);
+    const result = runner(
+      tool,
+      [...IMAGEMAGICK_RESOURCE_LIMIT_ARGS, inputSpec, "png:-"],
+      image.bytes,
+    );
     if (result.error) {
       failures.push(`${tool}: ${result.error.message}`);
       if (isMissingCommandError(result.error)) {
@@ -188,6 +183,8 @@ export function transcodeToSupportedFormat(
       failures.push(`${tool} exited with status ${result.status}${stderr ? `: ${stderr}` : ""}`);
       break;
     }
+    assertImageWithinByteLimit(result.stdout.length, "Transcoded image", environment);
+    assertImageBytesMatchMimeType(result.stdout, "image/png", "Transcoded image");
     return {
       bytes: new Uint8Array(result.stdout),
       mimeType: "image/png",

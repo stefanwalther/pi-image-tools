@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const EXTENSION_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const TEST_DIST_DIR = join(EXTENSION_ROOT, ".test-providers-dist");
 const TSCONFIG_PATH = join(TEST_DIST_DIR, "tsconfig.test.json");
-const NPX_COMMAND = process.platform === "win32" ? (process.env.ComSpec || "cmd.exe") : "npx";
+const TSC_SCRIPT = join(EXTENSION_ROOT, "node_modules", "typescript", "bin", "tsc");
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 function compileTestModules() {
@@ -39,12 +39,7 @@ function compileTestModules() {
     "utf-8",
   );
 
-  const commandArgs =
-    process.platform === "win32"
-      ? ["/d", "/s", "/c", `npx --yes -p typescript@5.7.3 tsc -p ${TSCONFIG_PATH}`]
-      : ["--yes", "-p", "typescript@5.7.3", "tsc", "-p", TSCONFIG_PATH];
-
-  execFileSync(NPX_COMMAND, commandArgs, {
+  execFileSync(process.execPath, [TSC_SCRIPT, "-p", TSCONFIG_PATH], {
     cwd: EXTENSION_ROOT,
     stdio: "pipe",
   });
@@ -205,11 +200,48 @@ test("readClipboardImage transcodes unsupported MIME types using the injected ru
   assert.equal(result.mimeType, "image/png");
   assert.deepEqual(Buffer.from(result.bytes), PNG_HEADER);
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].args, ["bmp:-", "png:-"]);
+  assert.deepEqual(calls[0].args, [
+    "-limit", "area", "100MP",
+    "-limit", "memory", "256MiB",
+    "-limit", "map", "512MiB",
+    "-limit", "disk", "512MiB",
+    "bmp:-",
+    "png:-",
+  ]);
+});
+
+test("readClipboardImage enforces the byte limit before invoking an external transcoder", async () => {
+  const registry = new ClipboardProviderRegistry([
+    createMockProvider({
+      id: "oversized-bmp-source",
+      priority: 10,
+      result: {
+        available: true,
+        image: { bytes: new Uint8Array(Buffer.alloc(8, 1)), mimeType: "image/bmp" },
+      },
+    }),
+  ]);
+  let runnerCalled = false;
+
+  await assert.rejects(
+    () => readClipboardImage({
+      platform: "linux",
+      environment: { DISPLAY: ":0", PI_IMAGE_TOOLS_MAX_IMAGE_BYTES: "4" },
+      registry,
+      transcode: {
+        runner: () => {
+          runnerCalled = true;
+          return { status: 0, stdout: PNG_BYTES, stderr: Buffer.alloc(0), pid: 0, output: [], signal: null };
+        },
+      },
+    }),
+    /Clipboard image is too large/,
+  );
+
+  assert.equal(runnerCalled, false);
 });
 
 test("readClipboardImage leaves already-supported formats untouched", async () => {
-  const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
   const registry = new ClipboardProviderRegistry([
     createMockProvider({
       id: "png-source",

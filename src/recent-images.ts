@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -11,15 +12,21 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 
-import { extensionToMimeType, mimeTypeToExtension } from "./image-mime.js";
+import { sanitizeTerminalText } from "./errors.js";
+import { assertImageBytesMatchMimeType, extensionToMimeType, mimeTypeToExtension } from "./image-mime.js";
 import { assertImageWithinByteLimit, formatByteLimit } from "./image-size.js";
 import type { ClipboardImage } from "./types.js";
 
 export const RECENT_IMAGE_ENV_VAR = "PI_IMAGE_TOOLS_RECENT_DIRS";
 export const RECENT_IMAGE_CACHE_DIR_ENV_VAR = "PI_IMAGE_TOOLS_RECENT_CACHE_DIR";
+export const RECENT_IMAGE_CACHE_ENABLED_ENV_VAR = "PI_IMAGE_TOOLS_RECENT_CACHE_ENABLED";
+export const RECENT_IMAGE_CACHE_MAX_AGE_HOURS_ENV_VAR = "PI_IMAGE_TOOLS_RECENT_CACHE_MAX_AGE_HOURS";
 
 const DEFAULT_MAX_RECENT_IMAGES = 30;
 const DEFAULT_MAX_CACHE_FILES = 160;
+const DEFAULT_MAX_CACHE_AGE_HOURS = 24;
+const PRIVATE_DIRECTORY_MODE = 0o700;
+const PRIVATE_FILE_MODE = 0o600;
 
 const SCREENSHOT_NAME_PATTERNS: readonly RegExp[] = [
   /^screenshot/i,
@@ -70,6 +77,8 @@ export interface DiscoverRecentImagesOptions {
 
 export interface PersistRecentImageOptions {
   maxCacheFiles?: number;
+  maxCacheAgeMs?: number;
+  nowMs?: number;
   environment?: NodeJS.ProcessEnv;
 }
 
@@ -103,6 +112,29 @@ export function getRecentImageCacheDirectory(environment: NodeJS.ProcessEnv = pr
   }
 
   return join(tmpdir(), "pi-image-tools", "recent-cache");
+}
+
+function isFalseEnvironmentValue(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === "0" || normalized === "false" || normalized === "no" || normalized === "off";
+}
+
+export function isRecentImageCacheEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
+  return !isFalseEnvironmentValue(environment[RECENT_IMAGE_CACHE_ENABLED_ENV_VAR]);
+}
+
+function getRecentImageCacheMaxAgeMs(environment: NodeJS.ProcessEnv): number {
+  const configured = environment[RECENT_IMAGE_CACHE_MAX_AGE_HOURS_ENV_VAR]?.trim();
+  if (!configured) {
+    return DEFAULT_MAX_CACHE_AGE_HOURS * 60 * 60 * 1000;
+  }
+
+  const hours = Number(configured);
+  if (!Number.isFinite(hours) || hours <= 0) {
+    throw new Error(`${RECENT_IMAGE_CACHE_MAX_AGE_HOURS_ENV_VAR} must be a positive number of hours.`);
+  }
+
+  return hours * 60 * 60 * 1000;
 }
 
 function parseConfiguredSources(environment: NodeJS.ProcessEnv, homeDirectory: string): string[] {
@@ -233,16 +265,23 @@ function buildSources(options: DiscoverRecentImagesOptions): RecentImageSource[]
   const homeDirectory = options.homeDirectory ?? homedir();
   const environment = options.environment ?? process.env;
 
-  const cacheSource: RecentImageSource = {
-    path: getRecentImageCacheDirectory(environment),
-    filterScreenshotNames: false,
-  };
+  const cacheSources: RecentImageSource[] = [];
+  if (isRecentImageCacheEnabled(environment)) {
+    const cacheDirectory = getRecentImageCacheDirectory(environment);
+    pruneCacheDirectory(
+      cacheDirectory,
+      DEFAULT_MAX_CACHE_FILES,
+      getRecentImageCacheMaxAgeMs(environment),
+      Date.now(),
+    );
+    cacheSources.push({ path: cacheDirectory, filterScreenshotNames: false });
+  }
 
   const configuredPaths = parseConfiguredSources(environment, homeDirectory);
   if (configuredPaths.length > 0) {
     return dedupeSources(
       [
-        cacheSource,
+        ...cacheSources,
         ...configuredPaths.map((pathValue) => ({
           path: pathValue,
           filterScreenshotNames: false,
@@ -252,7 +291,7 @@ function buildSources(options: DiscoverRecentImagesOptions): RecentImageSource[]
     );
   }
 
-  return dedupeSources([cacheSource, ...getPlatformDefaultSources(platform, homeDirectory)], platform);
+  return dedupeSources([...cacheSources, ...getPlatformDefaultSources(platform, homeDirectory)], platform);
 }
 
 function dedupeCandidates(
@@ -297,8 +336,13 @@ export function discoverRecentImages(options: DiscoverRecentImagesOptions = {}):
   };
 }
 
-function pruneCacheDirectory(cacheDirectory: string, maxCacheFiles: number): void {
-  if (maxCacheFiles < 1 || !existsSync(cacheDirectory)) {
+function pruneCacheDirectory(
+  cacheDirectory: string,
+  maxCacheFiles: number,
+  maxCacheAgeMs: number,
+  nowMs: number,
+): void {
+  if (maxCacheFiles < 1 || maxCacheAgeMs < 1 || !existsSync(cacheDirectory)) {
     return;
   }
 
@@ -331,11 +375,12 @@ function pruneCacheDirectory(cacheDirectory: string, maxCacheFiles: number): voi
     .filter((entry): entry is { fullPath: string; modifiedAtMs: number } => entry !== null)
     .sort((left, right) => right.modifiedAtMs - left.modifiedAtMs);
 
-  if (imageFiles.length <= maxCacheFiles) {
-    return;
-  }
+  const expiredCutoffMs = nowMs - maxCacheAgeMs;
+  const expiredFiles = imageFiles.filter((file) => file.modifiedAtMs < expiredCutoffMs);
+  const retainedFiles = imageFiles.filter((file) => file.modifiedAtMs >= expiredCutoffMs);
+  const filesToDelete = [...expiredFiles, ...retainedFiles.slice(maxCacheFiles)];
 
-  for (const staleFile of imageFiles.slice(maxCacheFiles)) {
+  for (const staleFile of filesToDelete) {
     try {
       unlinkSync(staleFile.fullPath);
     } catch (error) {
@@ -348,23 +393,40 @@ function pruneCacheDirectory(cacheDirectory: string, maxCacheFiles: number): voi
 export function persistImageToRecentCache(
   image: ClipboardImage,
   options: PersistRecentImageOptions = {},
-): string {
+): string | null {
+  const environment = options.environment ?? process.env;
+  if (!isRecentImageCacheEnabled(environment)) {
+    return null;
+  }
+
   if (!image.bytes || image.bytes.length === 0) {
     throw new Error("Cannot cache an empty image payload.");
   }
 
-  const environment = options.environment ?? process.env;
   assertImageWithinByteLimit(image.bytes.length, "Cached image", environment);
   const cacheDirectory = getRecentImageCacheDirectory(environment);
   const extension = mimeTypeToExtension(image.mimeType);
 
-  mkdirSync(cacheDirectory, { recursive: true });
+  mkdirSync(cacheDirectory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
+  if (process.platform !== "win32") {
+    try {
+      chmodSync(cacheDirectory, PRIVATE_DIRECTORY_MODE);
+    } catch {
+      // The write below still uses a private file mode; custom filesystems may
+      // reject chmod even when the directory is already private.
+    }
+  }
 
-  const filePath = join(cacheDirectory, `pi-recent-${Date.now()}-${randomUUID()}.${extension}`);
-  writeFileSync(filePath, Buffer.from(image.bytes));
+  const nowMs = options.nowMs ?? Date.now();
+  const filePath = join(cacheDirectory, `pi-recent-${nowMs}-${randomUUID()}.${extension}`);
+  writeFileSync(filePath, Buffer.from(image.bytes), {
+    flag: "wx",
+    mode: PRIVATE_FILE_MODE,
+  });
 
   const maxCacheFiles = options.maxCacheFiles ?? DEFAULT_MAX_CACHE_FILES;
-  pruneCacheDirectory(cacheDirectory, maxCacheFiles);
+  const maxCacheAgeMs = options.maxCacheAgeMs ?? getRecentImageCacheMaxAgeMs(environment);
+  pruneCacheDirectory(cacheDirectory, maxCacheFiles, maxCacheAgeMs, nowMs);
 
   return filePath;
 }
@@ -424,7 +486,7 @@ export function formatRecentImageLabel(candidate: RecentImageCandidate, nowMs = 
   const size = formatByteLimit(candidate.sizeBytes);
   const shortPath = abbreviatePath(candidate.path, 64);
 
-  return `${candidate.name} • ${age} • ${size} • ${shortPath}`;
+  return sanitizeTerminalText(`${candidate.name} • ${age} • ${size} • ${shortPath}`);
 }
 
 export function loadRecentImage(
@@ -438,8 +500,13 @@ export function loadRecentImage(
     throw new Error(`File is empty: ${candidate.path}`);
   }
 
+  const mimeType = assertImageBytesMatchMimeType(
+    raw,
+    candidate.mimeType,
+    `Recent image ${candidate.name}`,
+  );
   return {
     bytes: new Uint8Array(raw),
-    mimeType: candidate.mimeType,
+    mimeType,
   };
 }

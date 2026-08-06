@@ -3,25 +3,24 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerPasteImageCommand } from "./commands.js";
 import { loadImageToolsConfig } from "./config.js";
 import { DebugLogger } from "./debug-logger.js";
-import { getErrorMessage } from "./errors.js";
+import { getErrorMessage, sanitizeTerminalText } from "./errors.js";
 import { assertImageWithinByteLimit } from "./image-size.js";
 import { registerImagePasteKeybindings } from "./keybindings.js";
+import {
+  attachmentMarker,
+  createPendingImage,
+  resolvePendingImageSubmission,
+  type ImagePayload,
+  type PendingImage,
+} from "./pending-images.js";
 import type { ClipboardImage, PasteContext } from "./types.js";
 
-const IMAGE_ATTACHMENT_INDICATOR = "[󰈟 Image Attached]";
-const IMAGE_PREVIEW_CUSTOM_TYPE = "pi-image-tools-preview";
 const RECENT_IMAGE_ENV_VAR = "PI_IMAGE_TOOLS_RECENT_DIRS";
 const RECENT_IMAGE_CACHE_DIR_ENV_VAR = "PI_IMAGE_TOOLS_RECENT_CACHE_DIR";
-
-type ImagePayload = {
-  type: "image";
-  data: string;
-  mimeType: string;
-};
-
-interface PendingImage extends ImagePayload {}
+const RECENT_IMAGE_CACHE_ENABLED_ENV_VAR = "PI_IMAGE_TOOLS_RECENT_CACHE_ENABLED";
 
 type ClipboardModule = typeof import("./clipboard.js");
+type DraftImageConfirmationModule = typeof import("./draft-image-confirmation.js");
 type ImagePreviewModule = typeof import("./image-preview.js");
 type InlineUserPreviewModule = typeof import("./inline-user-preview.js");
 type RecentImagesModule = typeof import("./recent-images.js");
@@ -82,29 +81,30 @@ function imageToBase64(image: ClipboardImage): string {
   return Buffer.from(image.bytes).toString("base64");
 }
 
-function countOccurrences(text: string, token: string): number {
-  if (token.length === 0) {
-    return 0;
+function extractImagePayloads(value: unknown): ImagePayload[] {
+  if (!Array.isArray(value)) {
+    return [];
   }
 
-  let count = 0;
-  let cursor = 0;
-  while (cursor < text.length) {
-    const index = text.indexOf(token, cursor);
-    if (index === -1) {
-      break;
+  const images: ImagePayload[] = [];
+  for (const item of value) {
+    if (
+      typeof item !== "object" ||
+      item === null ||
+      (item as { type?: unknown }).type !== "image" ||
+      typeof (item as { data?: unknown }).data !== "string" ||
+      typeof (item as { mimeType?: unknown }).mimeType !== "string"
+    ) {
+      continue;
     }
 
-    count += 1;
-    cursor = index + token.length;
+    images.push({
+      type: "image",
+      data: (item as { data: string }).data,
+      mimeType: (item as { mimeType: string }).mimeType,
+    });
   }
-
-  return count;
-}
-
-function removeAttachmentIndicators(text: string): string {
-  const withoutMarkers = text.split(IMAGE_ATTACHMENT_INDICATOR).join("");
-  return withoutMarkers.replace(/\n{3,}/g, "\n\n").trim();
+  return images;
 }
 
 async function cacheImageForRecentPicker(ctx: PasteContext, image: ClipboardImage): Promise<void> {
@@ -128,73 +128,62 @@ function queueImageAttachment(
   successMessage: string,
   options: { cacheForRecentPicker?: boolean } = {},
 ): void {
-  pendingImages.push({
-    type: "image",
-    data: imageToBase64(image),
-    mimeType: image.mimeType,
-  });
-
-  if (options.cacheForRecentPicker) {
-    void cacheImageForRecentPicker(ctx, image);
-  }
+  const pendingImage = createPendingImage(
+    {
+      type: "image",
+      data: imageToBase64(image),
+      mimeType: image.mimeType,
+    },
+    options.cacheForRecentPicker === true,
+    pendingImages,
+  );
+  pendingImages.push(pendingImage);
 
   if (!ctx.hasUI) {
     return;
   }
 
-  ctx.ui.pasteToEditor(`${IMAGE_ATTACHMENT_INDICATOR} `);
+  ctx.ui.pasteToEditor(`${attachmentMarker(pendingImage.id)} `);
   ctx.ui.notify(successMessage, "info");
 }
 
 function buildRecentImageEmptyStateMessage(
   searchedDirectories: readonly string[],
   cacheDirectory: string,
+  cacheEnabled: boolean,
 ): string {
   const searched =
     searchedDirectories.length > 0
       ? searchedDirectories.join("; ")
       : "No directories configured";
 
-  return [
+  const cacheMessage = cacheEnabled
+    ? `Submitted clipboard images are cached in: ${cacheDirectory}`
+    : `Clipboard-image caching is disabled by ${RECENT_IMAGE_CACHE_ENABLED_ENV_VAR}.`;
+
+  return sanitizeTerminalText([
     `No recent images found. Searched: ${searched}`,
-    `Clipboard-pasted images are cached in: ${cacheDirectory}`,
+    cacheMessage,
     `Set ${RECENT_IMAGE_ENV_VAR} to a semicolon-separated list of directories to override defaults.`,
     `Set ${RECENT_IMAGE_CACHE_DIR_ENV_VAR} to customize the cache directory.`,
-  ].join(" ");
+  ].join(" "));
 }
 
-async function showRecentSelectionPreview(
-  pi: ExtensionAPI,
-  image: ClipboardImage,
-  cwd: string,
-  logger: DebugLogger,
-): Promise<void> {
-  const { buildPreviewItems } = await ensureImagePreviewDisplayRegistered(pi, logger);
-  const previewItems = await buildPreviewItems(
-    [
-      {
-        type: "image",
-        data: imageToBase64(image),
-        mimeType: image.mimeType,
-      },
-    ],
-    { cwd, logger },
+async function loadDraftImageConfirmationModule(): Promise<DraftImageConfirmationModule> {
+  return loadModule<DraftImageConfirmationModule>(
+    "draft-image-confirmation",
+    () => import("./draft-image-confirmation.js"),
   );
+}
 
-  if (previewItems.length === 0) {
-    return;
-  }
-
-  const previewMessage = {
-    customType: IMAGE_PREVIEW_CUSTOM_TYPE,
-    content: "",
-    display: true,
-    details: { items: previewItems },
-  };
-
-  setTimeout(() => {
-    pi.sendMessage(previewMessage, { triggerTurn: false });
-  }, 0);
+async function confirmDraftImage(
+  ctx: PasteContext,
+  image: ClipboardImage,
+  label: string,
+  logger: DebugLogger,
+): Promise<boolean> {
+  const module = await loadDraftImageConfirmationModule();
+  return module.confirmDraftImageAttachment(ctx, image, { label, logger });
 }
 
 export default function imageToolsExtension(pi: ExtensionAPI): void {
@@ -233,11 +222,17 @@ export default function imageToolsExtension(pi: ExtensionAPI): void {
         return;
       }
 
+      const confirmed = await confirmDraftImage(ctx, image, "Clipboard image", logger);
+      if (!confirmed) {
+        ctx.ui.notify("Clipboard image was not attached.", "info");
+        return;
+      }
+
       queueImageAttachment(
         ctx,
         pendingImages,
         image,
-        "Image attached from clipboard. Add your message, then send. A terminal preview will render after submit.",
+        "Verified clipboard image attached to draft. Delete the marker to discard it.",
         { cacheForRecentPicker: true },
       );
     } catch (error) {
@@ -256,6 +251,7 @@ export default function imageToolsExtension(pi: ExtensionAPI): void {
         discoverRecentImages,
         formatRecentImageLabel,
         getRecentImageCacheDirectory,
+        isRecentImageCacheEnabled,
         loadRecentImage,
       } = await loadModule<RecentImagesModule>("recent-images", () => import("./recent-images.js"));
       const discovery = discoverRecentImages();
@@ -264,6 +260,7 @@ export default function imageToolsExtension(pi: ExtensionAPI): void {
           buildRecentImageEmptyStateMessage(
             discovery.searchedDirectories,
             getRecentImageCacheDirectory(),
+            isRecentImageCacheEnabled(),
           ),
           "warning",
         );
@@ -288,46 +285,85 @@ export default function imageToolsExtension(pi: ExtensionAPI): void {
 
       const selectedCandidate = discovery.candidates[selectedIndex];
       const selectedImage = loadRecentImage(selectedCandidate);
+      const selectedDisplayName = sanitizeTerminalText(selectedCandidate.name);
 
-      void showRecentSelectionPreview(pi, selectedImage, ctx.cwd, logger).catch((error: unknown) => {
-        ctx.ui.notify(`Could not render recent image preview: ${getErrorMessage(error)}`, "warning");
-      });
+      const confirmed = await confirmDraftImage(
+        ctx,
+        selectedImage,
+        selectedDisplayName,
+        logger,
+      );
+      if (!confirmed) {
+        ctx.ui.notify("Recent image was not attached.", "info");
+        return;
+      }
 
       queueImageAttachment(
         ctx,
         pendingImages,
         selectedImage,
-        `Recent image attached: ${selectedCandidate.name}. Add your message, then send. A terminal preview will render after submit.`,
+        `Verified recent image attached: ${selectedDisplayName}. Delete the marker to discard it.`,
       );
     } catch (error) {
       ctx.ui.notify(`Recent image picker failed: ${getErrorMessage(error)}`, "warning");
     }
   };
 
-  pi.on("input", async (event) => {
+  pi.on("input", async (event, ctx) => {
     if (event.source === "extension") {
       return { action: "continue" as const };
+    }
+
+    const submittedImages = extractImagePayloads(event.images);
+    if (event.source === "interactive" && submittedImages.length > 0) {
+      const module = await loadDraftImageConfirmationModule();
+      const confirmed = await module.confirmImagePayloadsBeforeSubmit(
+        ctx,
+        submittedImages,
+        { label: submittedImages.length === 1 ? "Attached image" : "Attached images", logger },
+      );
+      if (!confirmed) {
+        if (ctx.hasUI) {
+          ctx.ui.setEditorText(event.text);
+          ctx.ui.notify("Image submission cancelled. Reattach the image when ready.", "warning");
+        }
+        return { action: "handled" as const };
+      }
     }
 
     if (pendingImages.length === 0) {
       return { action: "continue" as const };
     }
 
-    const markerCount = countOccurrences(event.text, IMAGE_ATTACHMENT_INDICATOR);
-    if (markerCount === 0) {
-      pendingImages.length = 0;
-      return { action: "continue" as const };
+    const submission = resolvePendingImageSubmission(event.text, pendingImages);
+    pendingImages.length = 0;
+    if (submission.images.length === 0) {
+      return submission.text === event.text
+        ? { action: "continue" as const }
+        : {
+            action: "transform" as const,
+            text: submission.text,
+            images: event.images,
+          };
     }
 
-    const imagesToAttach = pendingImages.splice(0, markerCount);
-    if (imagesToAttach.length === 0) {
-      return { action: "continue" as const };
+    for (const image of submission.images) {
+      if (!image.cacheForRecentPicker) {
+        continue;
+      }
+      void cacheImageForRecentPicker(ctx, {
+        bytes: new Uint8Array(Buffer.from(image.data, "base64")),
+        mimeType: image.mimeType,
+      });
     }
 
+    const imagePayloads = submission.images.map(
+      ({ id: _id, cacheForRecentPicker: _cache, ...image }) => image,
+    );
     return {
       action: "transform" as const,
-      text: removeAttachmentIndicators(event.text),
-      images: [...(event.images ?? []), ...imagesToAttach],
+      text: submission.text,
+      images: [...(event.images ?? []), ...imagePayloads],
     };
   });
 

@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -70,7 +70,12 @@ export class DebugLogger {
     }
 
     this.ensureDebugDirectory();
-    await appendFile(this.logPath, line, "utf-8");
+    await appendFile(this.logPath, line, {
+      encoding: "utf-8",
+      flag: "a",
+      mode: 0o600,
+    });
+    chmodSync(this.logPath, 0o600);
   }
 
   private ensureDebugDirectory(): void {
@@ -78,7 +83,8 @@ export class DebugLogger {
       return;
     }
 
-    mkdirSync(this.debugDirectory, { recursive: true });
+    mkdirSync(this.debugDirectory, { recursive: true, mode: 0o700 });
+    chmodSync(this.debugDirectory, 0o700);
     this.debugDirectoryReady = true;
   }
 }

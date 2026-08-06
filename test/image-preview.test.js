@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const EXTENSION_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TEST_DIST_DIR = join(EXTENSION_ROOT, ".test-dist");
 const TSCONFIG_PATH = join(TEST_DIST_DIR, "tsconfig.test.json");
-const NPX_COMMAND = process.platform === "win32" ? (process.env.ComSpec || "cmd.exe") : "npx";
+const TSC_SCRIPT = join(EXTENSION_ROOT, "node_modules", "typescript", "bin", "tsc");
 const SAMPLE_IMAGE = {
   type: "image",
   data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII=",
@@ -46,17 +46,7 @@ function compileTestModules() {
     "utf-8",
   );
 
-  const commandArgs =
-    process.platform === "win32"
-      ? [
-          "/d",
-          "/s",
-          "/c",
-          `npx --yes -p typescript@5.7.3 tsc -p ${TSCONFIG_PATH}`,
-        ]
-      : ["--yes", "-p", "typescript@5.7.3", "tsc", "-p", TSCONFIG_PATH];
-
-  execFileSync(NPX_COMMAND, commandArgs, {
+  execFileSync(process.execPath, [TSC_SCRIPT, "-p", TSCONFIG_PATH], {
     cwd: EXTENSION_ROOT,
     stdio: "pipe",
   });
@@ -120,9 +110,23 @@ const clipboardModule = await import(pathToFileURL(join(TEST_DIST_DIR, "src", "c
 const recentImagesModule = await import(pathToFileURL(join(TEST_DIST_DIR, "src", "recent-images.js")).href);
 const sixelProtocolModule = await import(pathToFileURL(join(TEST_DIST_DIR, "src", "sixel-protocol.js")).href);
 const inlineUserPreviewModule = await import(pathToFileURL(join(TEST_DIST_DIR, "src", "inline-user-preview.js")).href);
+const draftImageConfirmationModule = await import(
+  pathToFileURL(join(TEST_DIST_DIR, "src", "draft-image-confirmation.js")).href
+);
+const pendingImagesModule = await import(
+  pathToFileURL(join(TEST_DIST_DIR, "src", "pending-images.js")).href
+);
+const imageToolsExtension = (
+  await import(pathToFileURL(join(TEST_DIST_DIR, "src", "index.js")).href)
+).default;
 const codingAgentModule = await import("@earendil-works/pi-coding-agent");
+const tuiModule = await import("@earendil-works/pi-tui");
 
-const { buildPreviewItems } = imagePreviewModule;
+const {
+  buildPreviewItems,
+  previewItemsCanRenderVisually,
+  registerImagePreviewDisplay,
+} = imagePreviewModule;
 const { getBase64DecodedByteLength } = await import(pathToFileURL(join(TEST_DIST_DIR, "src", "image-size.js")).href);
 const {
   DEFAULT_TERMINAL_IMAGE_WIDTH_CELLS,
@@ -131,10 +135,16 @@ const {
 } = terminalWidthModule;
 const { extensionToMimeType, mimeTypeToExtension, normalizeMimeType, selectPreferredImageMimeType } = imageMimeModule;
 const { hasGraphicalSession, readClipboardImage } = clipboardModule;
-const { discoverRecentImages, persistImageToRecentCache, loadRecentImage } = recentImagesModule;
+const { discoverRecentImages, formatRecentImageLabel, persistImageToRecentCache, loadRecentImage } = recentImagesModule;
+const { getErrorMessage, sanitizeTerminalText } = await import(
+  pathToFileURL(join(TEST_DIST_DIR, "src", "errors.js")).href
+);
 const { ensureCompleteSixelSequence } = sixelProtocolModule;
 const { registerInlineUserImagePreview } = inlineUserPreviewModule;
+const { confirmImagePayloadsBeforeSubmit, confirmPreviewItems } = draftImageConfirmationModule;
+const { attachmentMarker, resolvePendingImageSubmission } = pendingImagesModule;
 const { InteractiveMode, UserMessageComponent } = codingAgentModule;
+const { getCapabilities, setCapabilities } = tuiModule;
 
 const originalCwd = process.cwd();
 
@@ -154,8 +164,9 @@ test("buildPreviewItems honors project terminal.imageWidthCells overrides", asyn
       terminal: { imageWidthCells: 93 },
     });
 
-    const items = await withEnv({ [DISABLE_SIXEL_ENV]: "1" }, () =>
-      buildPreviewItems([SAMPLE_IMAGE], {
+    const items = await withEnv(
+      { [DISABLE_SIXEL_ENV]: "1" },
+      () => buildPreviewItems([SAMPLE_IMAGE], {
         cwd: fixture.projectDir,
         agentDir: fixture.agentDir,
       }),
@@ -215,6 +226,423 @@ test("resolveTerminalImageWidthCells falls back to the documented default for in
   }
 });
 
+
+test("macOS tmux uses ImageMagick Sixel only when tmux advertises support", async () => {
+  const calls = [];
+  const runner = async (command, args, options) => {
+    calls.push({ command, args: [...args], options });
+    if (command === "tmux") {
+      return {
+        status: 0,
+        stdout: Buffer.from("RGB,sixel,hyperlinks\n"),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    if (args[0] === "-list") {
+      return {
+        status: 0,
+        stdout: Buffer.from("      SIXEL* SIXEL     rw-   DEC SIXEL Graphics Format\n"),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    return {
+      status: 0,
+      stdout: Buffer.from("q\"1;1;1;1#0~~"),
+      stderr: Buffer.alloc(0),
+    };
+  };
+
+  const items = await buildPreviewItems([SAMPLE_IMAGE], {
+    environment: { TMUX: "/tmp/tmux", WEZTERM_PANE: "1" },
+    platform: "darwin",
+    sixelProcessRunner: runner,
+  });
+
+  assert.equal(items.length, 1);
+  assert.equal(items[0].protocol, "sixel");
+  assert.equal(items[0].sixelSequence, "\x1bPq\"1;1;1;1#0~~\x1b\\");
+  assert.deepEqual(calls.map(({ command }) => command), ["tmux", "magick", "magick"]);
+  assert.deepEqual(calls[0].args, ["display-message", "-p", "#{client_termfeatures}"]);
+  assert.equal(calls[0].options.timeout, 15_000);
+  assert.deepEqual(calls[1].args, ["-list", "format"]);
+  assert.equal(calls[1].options.timeout, 15_000);
+  assert.equal(calls[2].args.at(-1), "sixel:-");
+  assert.equal(calls[2].args.includes("-resize"), true);
+});
+
+test("macOS tmux fails closed when the client lacks Sixel support", async () => {
+  const calls = [];
+  const items = await buildPreviewItems([SAMPLE_IMAGE], {
+    environment: { TMUX: "/tmp/tmux", WEZTERM_PANE: "1" },
+    platform: "darwin",
+    sixelProcessRunner: async (command, args, options) => {
+      calls.push({ command, args: [...args], options });
+      return {
+        status: 0,
+        stdout: Buffer.from("RGB,hyperlinks\n"),
+        stderr: Buffer.alloc(0),
+      };
+    },
+  });
+
+  assert.equal(items.length, 1);
+  assert.equal(items[0].protocol, "native");
+  assert.match(items[0].warning, /does not advertise Sixel support/);
+  assert.deepEqual(calls.map(({ command }) => command), ["tmux"]);
+});
+
+test("serialized preview messages cannot register a terminal-sequence renderer", () => {
+  let rendererRegistered = false;
+  registerImagePreviewDisplay({
+    on() {},
+    registerMessageRenderer() {
+      rendererRegistered = true;
+    },
+  });
+
+  assert.equal(rendererRegistered, false);
+});
+
+test("preview building rejects malformed or mismatched session image payloads", async () => {
+  await assert.rejects(
+    () => buildPreviewItems([{
+      type: "image",
+      data: " ".repeat(2_048),
+      mimeType: "image/png",
+    }], {
+      environment: {
+        [DISABLE_SIXEL_ENV]: "1",
+        PI_IMAGE_TOOLS_MAX_IMAGE_BYTES: "4",
+      },
+    }),
+    /encoded payload is too large/i,
+  );
+
+  await assert.rejects(
+    () => withEnv(
+      { [DISABLE_SIXEL_ENV]: "1" },
+      () => buildPreviewItems([{
+        type: "image",
+        data: "%%%not-base64%%%",
+        mimeType: "image/png",
+      }]),
+    ),
+    /valid base64 data/i,
+  );
+
+  await assert.rejects(
+    () => withEnv(
+      { [DISABLE_SIXEL_ENV]: "1" },
+      () => buildPreviewItems([{
+        type: "image",
+        data: Buffer.from("BM").toString("base64"),
+        mimeType: "image/png",
+      }]),
+    ),
+    /does not match declared MIME type image\/png/i,
+  );
+});
+
+test("visual confirmation requires every preview item to render", () => {
+  assert.equal(
+    previewItemsCanRenderVisually([
+      {
+        protocol: "sixel",
+        mimeType: SAMPLE_IMAGE.mimeType,
+        rows: 1,
+        maxWidthCells: 20,
+        sixelSequence: "renderable",
+      },
+      {
+        protocol: "native",
+        mimeType: SAMPLE_IMAGE.mimeType,
+        rows: 1,
+        maxWidthCells: 20,
+      },
+    ]),
+    false,
+  );
+});
+
+test("draft confirmation rejects images that cannot all fit in the visual confirmation", async () => {
+  const notifications = [];
+  let customCalled = false;
+  const confirmed = await confirmImagePayloadsBeforeSubmit(
+    {
+      cwd: process.cwd(),
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom() {
+          customCalled = true;
+          return Promise.resolve(true);
+        },
+        notify(message, level) {
+          notifications.push({ message, level });
+        },
+      },
+    },
+    [SAMPLE_IMAGE, SAMPLE_IMAGE, SAMPLE_IMAGE, SAMPLE_IMAGE],
+  );
+
+  assert.equal(confirmed, false);
+  assert.equal(customCalled, false);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].message, /at most 3 images/);
+  assert.equal(notifications[0].level, "warning");
+});
+
+test("draft confirmation is UI-only and accepts Enter or rejects Escape", async () => {
+  const previewItems = [{
+    protocol: "native",
+    mimeType: SAMPLE_IMAGE.mimeType,
+    rows: 1,
+    maxWidthCells: 20,
+    data: SAMPLE_IMAGE.data,
+  }];
+  const theme = {
+    bold: (text) => text,
+    fg: (_color, text) => text,
+  };
+
+  async function runWithKey(key) {
+    let rendered = [];
+    const ctx = {
+      mode: "tui",
+      ui: {
+        custom(factory) {
+          return new Promise((resolve) => {
+            const component = factory({ requestRender() {} }, theme, {}, resolve);
+            rendered = component.render(80);
+            component.handleInput(key);
+          });
+        },
+      },
+    };
+
+    const confirmed = await confirmPreviewItems(ctx, previewItems, { label: "Clipboard image" });
+    return { confirmed, rendered };
+  }
+
+  const accepted = await runWithKey("\r");
+  assert.equal(accepted.confirmed, true);
+  assert.match(accepted.rendered.join("\n"), /NOT SENT/);
+  assert.match(accepted.rendered.join("\n"), /Enter attach/);
+
+  const rejected = await runWithKey("\x1b");
+  assert.equal(rejected.confirmed, false);
+});
+
+test("unique attachment markers preserve image identity when another marker is deleted", () => {
+  const first = {
+    id: "111111111111",
+    type: "image",
+    data: "first-image",
+    mimeType: "image/png",
+    cacheForRecentPicker: false,
+  };
+  const second = {
+    id: "222222222222",
+    type: "image",
+    data: "second-image",
+    mimeType: "image/png",
+    cacheForRecentPicker: true,
+  };
+  const firstMarker = attachmentMarker(first.id);
+  const secondMarker = attachmentMarker(second.id);
+
+  const submission = resolvePendingImageSubmission(
+    `${secondMarker} describe this`,
+    [first, second],
+  );
+
+  assert.equal(firstMarker === secondMarker, false);
+  assert.equal(submission.images.length, 1);
+  assert.equal(submission.images[0].id, second.id);
+  assert.equal(submission.text, "describe this");
+});
+
+test("duplicate attachment markers cannot duplicate an image payload", () => {
+  const pending = {
+    id: "333333333333",
+    type: "image",
+    data: "one-image",
+    mimeType: "image/png",
+    cacheForRecentPicker: false,
+  };
+  const marker = attachmentMarker(pending.id);
+  const submission = resolvePendingImageSubmission(`${marker} ${marker}`, [pending]);
+
+  assert.equal(submission.images.length, 1);
+  assert.equal(submission.text, "");
+});
+
+test("recent-image flow confirms visually without creating a pre-send session message", async () => {
+  const fixture = createFixture();
+  const imagePath = join(fixture.projectDir, "Screenshot verified.png");
+  const previousRecentDirs = process.env.PI_IMAGE_TOOLS_RECENT_DIRS;
+  const previousCapabilities = getCapabilities();
+  const handlers = new Map();
+  let command;
+  let editorText = "";
+  let sendMessageCalled = false;
+  const theme = {
+    bold: (text) => text,
+    fg: (_color, text) => text,
+  };
+
+  try {
+    writeFileSync(imagePath, Buffer.from(SAMPLE_IMAGE.data, "base64"));
+    process.env.PI_IMAGE_TOOLS_RECENT_DIRS = fixture.projectDir;
+    setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+
+    const pi = {
+      on(name, handler) {
+        handlers.set(name, handler);
+      },
+      registerCommand(name, definition) {
+        if (name === "paste-image") command = definition;
+      },
+      registerShortcut() {},
+      registerMessageRenderer() {},
+      sendMessage() {
+        sendMessageCalled = true;
+      },
+    };
+    imageToolsExtension(pi);
+
+    const ctx = {
+      cwd: fixture.projectDir,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom(factory) {
+          return new Promise((resolve) => {
+            const component = factory({ requestRender() {} }, theme, {}, resolve);
+            assert.match(component.render(80).join("\n"), /NOT SENT/);
+            component.handleInput("\r");
+          });
+        },
+        notify() {},
+        pasteToEditor(text) {
+          editorText += text;
+        },
+        select(_title, options) {
+          return Promise.resolve(options[0]);
+        },
+      },
+    };
+
+    await command.handler("recent", ctx);
+    assert.match(editorText, /Image Attached/);
+    assert.equal(sendMessageCalled, false);
+
+    const transformed = await handlers.get("input")(
+      { source: "interactive", text: `${editorText}describe this`, images: [] },
+      ctx,
+    );
+    assert.equal(transformed.action, "transform");
+    assert.equal(transformed.images.length, 1);
+    assert.equal(transformed.images[0].mimeType, "image/png");
+    assert.equal(sendMessageCalled, false);
+  } finally {
+    if (previousRecentDirs === undefined) delete process.env.PI_IMAGE_TOOLS_RECENT_DIRS;
+    else process.env.PI_IMAGE_TOOLS_RECENT_DIRS = previousRecentDirs;
+    setCapabilities(previousCapabilities);
+    fixture.cleanup();
+  }
+});
+
+test("interactive built-in image submissions require the same visual confirmation", async () => {
+  const previousCapabilities = getCapabilities();
+  setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+  const theme = {
+    bold: (text) => text,
+    fg: (_color, text) => text,
+  };
+
+  async function submitWithKey(key, image = SAMPLE_IMAGE) {
+    const handlers = new Map();
+    let restoredEditorText;
+    const pi = {
+      on(name, handler) {
+        handlers.set(name, handler);
+      },
+      registerCommand() {},
+      registerShortcut() {},
+      registerMessageRenderer() {},
+    };
+    imageToolsExtension(pi);
+
+    const ctx = {
+      cwd: process.cwd(),
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom(factory) {
+          return new Promise((resolve) => {
+            const component = factory({ requestRender() {} }, theme, {}, resolve);
+            assert.match(component.render(80).join("\n"), /NOT SENT/);
+            component.handleInput(key);
+          });
+        },
+        notify() {},
+        setEditorText(text) {
+          restoredEditorText = text;
+        },
+      },
+    };
+
+    const result = await handlers.get("input")(
+      { source: "interactive", text: "describe this", images: [image] },
+      ctx,
+    );
+    return { result, restoredEditorText };
+  }
+
+  try {
+    const accepted = await submitWithKey("\r");
+    assert.equal(accepted.result.action, "continue");
+
+    const rejected = await submitWithKey("\x1b");
+    assert.equal(rejected.result.action, "handled");
+    assert.equal(rejected.restoredEditorText, "describe this");
+
+    const spoofed = await submitWithKey("\r", {
+      type: "image",
+      data: Buffer.from([0x42, 0x4d, 0x00, 0x00]).toString("base64"),
+      mimeType: "image/png",
+    });
+    assert.equal(spoofed.result.action, "handled");
+    assert.equal(spoofed.restoredEditorText, "describe this");
+  } finally {
+    setCapabilities(previousCapabilities);
+  }
+});
+
+test("draft confirmation fails closed outside interactive TUI mode", async () => {
+  let customCalled = false;
+  const confirmed = await confirmPreviewItems(
+    {
+      mode: "rpc",
+      ui: {
+        custom() {
+          customCalled = true;
+        },
+      },
+    },
+    [{
+      protocol: "native",
+      mimeType: SAMPLE_IMAGE.mimeType,
+      rows: 1,
+      maxWidthCells: 20,
+      data: SAMPLE_IMAGE.data,
+    }],
+  );
+
+  assert.equal(confirmed, false);
+  assert.equal(customCalled, false);
+});
 
 test("buildPreviewItems injects the Windows PowerShell sixel runner without spawning PowerShell", async () => {
   const calls = [];
@@ -310,7 +738,31 @@ test("Sixel protocol normalization wraps bare converter output as complete DCS",
   assert.equal(normalized.endsWith("\x1b\\"), true);
   assert.equal(normalized.includes("\n"), false);
   assert.equal(ensureCompleteSixelSequence("abc"), "\x1bPqabc\x1b\\");
+  assert.equal(ensureCompleteSixelSequence("\x1bP0;0;0qabc\x1b\\"), "\x1bP0;0;0qabc\x1b\\");
   assert.equal(ensureCompleteSixelSequence(""), "");
+});
+
+test("Sixel protocol normalization rejects embedded terminal control sequences", () => {
+  assert.equal(
+    ensureCompleteSixelSequence("\x1bPqabc\x1b\\\x1b]52;c;dGVzdA==\x07\x1b\\"),
+    "",
+  );
+  assert.equal(ensureCompleteSixelSequence("qabc\x07"), "");
+  assert.equal(ensureCompleteSixelSequence("\x1b]52;c;dGVzdA==\x07"), "");
+});
+
+test("terminal-facing text strips control characters", () => {
+  assert.equal(sanitizeTerminalText("safe\nname\x1b]52;c;data\x07"), "safe name�]52;c;data�");
+  assert.equal(getErrorMessage(new Error("bad\x1b]8;;https://example.invalid\x07")), "bad�]8;;https://example.invalid�");
+
+  const label = formatRecentImageLabel({
+    name: "screen\x1b]52;c;data\x07.png",
+    path: "/tmp/screen\n.png",
+    modifiedAtMs: 1_000,
+    sizeBytes: 1_024,
+  }, 61_000);
+  assert.equal(/[\x00-\x1f\x7f-\x9f]/u.test(label), false);
+  assert.match(label, /screen�\]52;c;data�\.png/);
 });
 
 test("shared image MIME utilities normalize parameters and preserve preferred mappings", () => {
@@ -388,6 +840,90 @@ test("recent-cache pruning preserves non-extension-owned image files", () => {
   }
 });
 
+test("recent-cache files and directories use private permissions", () => {
+  const fixture = createFixture();
+  const cacheDirectory = join(fixture.projectDir, "private-cache");
+
+  try {
+    const createdFile = persistImageToRecentCache(
+      {
+        bytes: new Uint8Array(Buffer.from(SAMPLE_IMAGE.data, "base64")),
+        mimeType: "image/png",
+      },
+      { environment: { PI_IMAGE_TOOLS_RECENT_CACHE_DIR: cacheDirectory } },
+    );
+
+    assert.equal(typeof createdFile, "string");
+    if (process.platform !== "win32") {
+      assert.equal(statSync(cacheDirectory).mode & 0o777, 0o700);
+      assert.equal(statSync(createdFile).mode & 0o777, 0o600);
+    }
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("recent-cache pruning removes expired owned images but preserves user files", () => {
+  const fixture = createFixture();
+  const cacheDirectory = join(fixture.projectDir, "expiring-cache");
+  const staleOwnedFile = join(
+    cacheDirectory,
+    "pi-recent-1-00000000-0000-4000-8000-000000000000.png",
+  );
+  const userFile = join(cacheDirectory, "keep-me.png");
+
+  try {
+    mkdirSync(cacheDirectory, { recursive: true });
+    writeFileSync(staleOwnedFile, Buffer.from(SAMPLE_IMAGE.data, "base64"));
+    writeFileSync(userFile, Buffer.from(SAMPLE_IMAGE.data, "base64"));
+    const oldDate = new Date("2026-01-01T00:00:00Z");
+    utimesSync(staleOwnedFile, oldDate, oldDate);
+    utimesSync(userFile, oldDate, oldDate);
+
+    persistImageToRecentCache(
+      {
+        bytes: new Uint8Array(Buffer.from(SAMPLE_IMAGE.data, "base64")),
+        mimeType: "image/png",
+      },
+      {
+        environment: { PI_IMAGE_TOOLS_RECENT_CACHE_DIR: cacheDirectory },
+        maxCacheAgeMs: 24 * 60 * 60 * 1000,
+        nowMs: new Date("2026-07-29T00:00:00Z").getTime(),
+      },
+    );
+
+    assert.equal(existsSync(staleOwnedFile), false);
+    assert.equal(existsSync(userFile), true);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("recent-cache writes can be disabled", () => {
+  const fixture = createFixture();
+  const cacheDirectory = join(fixture.projectDir, "disabled-cache");
+
+  try {
+    const createdFile = persistImageToRecentCache(
+      {
+        bytes: new Uint8Array(Buffer.from(SAMPLE_IMAGE.data, "base64")),
+        mimeType: "image/png",
+      },
+      {
+        environment: {
+          PI_IMAGE_TOOLS_RECENT_CACHE_DIR: cacheDirectory,
+          PI_IMAGE_TOOLS_RECENT_CACHE_ENABLED: "0",
+        },
+      },
+    );
+
+    assert.equal(createdFile, null);
+    assert.equal(existsSync(cacheDirectory), false);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("recent image attachment loads enforce the configured max image byte limit", () => {
   const fixture = createFixture();
   const imagePath = join(fixture.projectDir, "oversized.png");
@@ -440,11 +976,36 @@ test("recent image attachment loads re-check actual bytes when candidate metadat
   }
 });
 
-test("base64 byte length rejects malformed image payloads with impossible padding", () => {
-  // ASSUMED: preview size validation should not undercount malformed base64 that
-  // Node would still decode into bytes, otherwise max-image-byte enforcement can
-  // be bypassed before preview conversion.
-  assert.equal(getBase64DecodedByteLength("===="), Buffer.from("====", "base64").length);
+test("recent image attachment rejects extension and byte-signature mismatches", () => {
+  const fixture = createFixture();
+  const imagePath = join(fixture.projectDir, "spoofed.png");
+  const bmpBytes = Buffer.from([0x42, 0x4d, 0x00, 0x00]);
+
+  try {
+    writeFileSync(imagePath, bmpBytes);
+    assert.throws(
+      () => loadRecentImage({
+        path: imagePath,
+        name: "spoofed.png",
+        mimeType: "image/png",
+        modifiedAtMs: Date.now(),
+        sizeBytes: bmpBytes.length,
+      }),
+      /does not match declared MIME type image\/png/,
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("base64 byte length validates payloads without decoding them", () => {
+  assert.equal(getBase64DecodedByteLength("TQ=="), 1);
+  assert.equal(getBase64DecodedByteLength("TWE="), 2);
+  assert.equal(getBase64DecodedByteLength("TWFu"), 3);
+  assert.equal(getBase64DecodedByteLength("TWE"), 2);
+  assert.throws(() => getBase64DecodedByteLength("===="), /valid base64/);
+  assert.throws(() => getBase64DecodedByteLength("abcde"), /valid base64/);
+  assert.throws(() => getBase64DecodedByteLength("abcd$"), /valid base64/);
 });
 
 test("inline user preview schedules session patches and adds preview below latest user message", async () => {

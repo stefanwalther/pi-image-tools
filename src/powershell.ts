@@ -31,7 +31,14 @@ export interface RunPowerShellCommandOptions {
   timeout: number;
 }
 
-const ALLOWED_BUFFERED_COMMANDS = new Set(["img2sixel", "powershell", "powershell.exe"]);
+const ALLOWED_BUFFERED_COMMANDS = new Set([
+  "convert",
+  "img2sixel",
+  "magick",
+  "powershell",
+  "powershell.exe",
+  "tmux",
+]);
 
 function encodePowerShell(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64");

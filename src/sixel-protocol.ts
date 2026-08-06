@@ -13,26 +13,51 @@ function normalizeSixelOutput(value: string): string {
   return value.replace(/\r?\n/g, "").replace(/\s+$/g, "");
 }
 
+function containsNonPrintableAscii(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const codeUnit = value.charCodeAt(index);
+    if (codeUnit < 0x20 || codeUnit > 0x7e) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Ensure the PowerShell Sixel output is emitted as a complete DCS sequence.
- * Some converters return only the sixel payload body; terminals need the
- * enclosing ESC P ... ESC \\ wrapper to render it as an image.
+ * Normalize converter output into exactly one Sixel DCS sequence. The payload
+ * is restricted to printable 7-bit bytes so malformed converter output cannot
+ * terminate the image early and inject another terminal control sequence.
  */
 export function ensureCompleteSixelSequence(sequence: string): string {
-  let normalized = normalizeSixelOutput(sequence);
+  const normalized = normalizeSixelOutput(sequence);
   if (normalized.length === 0) {
     return "";
   }
 
-  if (!normalized.startsWith(SIXEL_DCS_PREFIX)) {
-    normalized = `${SIXEL_DCS_PREFIX}${normalized.startsWith("q") ? normalized : `q${normalized}`}`;
+  const hasDcsPrefix = normalized.startsWith(SIXEL_DCS_PREFIX);
+  const hasStringTerminator = normalized.endsWith(STRING_TERMINATOR);
+  let payload = normalized;
+
+  if (hasDcsPrefix) {
+    payload = payload.slice(SIXEL_DCS_PREFIX.length);
+    if (hasStringTerminator) {
+      payload = payload.slice(0, -STRING_TERMINATOR.length);
+    }
+
+    const sixelIntroducerIndex = payload.indexOf("q");
+    const dcsParameters = payload.slice(0, sixelIntroducerIndex);
+    if (sixelIntroducerIndex < 0 || !/^[0-9;?]*$/.test(dcsParameters)) {
+      return "";
+    }
+  } else {
+    payload = payload.startsWith("q") ? payload : `q${payload}`;
   }
 
-  if (!normalized.endsWith(STRING_TERMINATOR)) {
-    normalized = `${normalized}${STRING_TERMINATOR}`;
+  if (containsNonPrintableAscii(payload)) {
+    return "";
   }
 
-  return normalized;
+  return `${SIXEL_DCS_PREFIX}${payload}${STRING_TERMINATOR}`;
 }
 
 export function buildSixelRenderLines(sequence: string, rows: number): string[] {
