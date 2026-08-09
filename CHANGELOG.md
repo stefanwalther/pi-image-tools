@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- Added a half-block text thumbnail for the persistent transcript preview, so submitted images no longer park a resident terminal image object in a region the TUI repaints continuously.
+- Added `PI_IMAGE_TOOLS_DISABLE_THUMBNAIL` to opt out of transcript thumbnails.
 - Added a UI-only **NOT SENT** confirmation before clipboard or recent images enter the draft.
 - Added configurable 24-hour cache expiry and a cache-disable environment switch.
 - Added raster-signature validation for clipboard and recent-file image payloads.
@@ -18,6 +20,9 @@
 - Documented the recommended macOS `Ctrl+V` workflow prominently, including the two-Enter send flow, `/paste-image` fallback, and the Option/Alt compose-key caveat.
 
 ### Fixed
+- Fixed the submitted-image preview flickering several times per second inside tmux. The transcript no longer holds a Sixel image; multiplexers redraw resident images at the end of every synchronized-output frame, which re-transmitted the whole payload at the TUI's render rate.
+- Fixed the Kitty transcript preview re-transmitting its payload on every frame: the `Image` instance is now reused per preview item instead of being reconstructed inside `render()`, which had minted a new Kitty image id each frame.
+- Fixed the Sixel confirmation preview leaving an orphaned image behind. Reserved rows now render as a space so they change when the preview closes, releasing the multiplexer's copy.
 - Required every image to render during visual confirmation and rejected submissions above the three-image preview limit.
 - Bounded encoded input before base64 normalization, rejected malformed base64 before decoding, and validated session-replayed image payloads before native or Sixel preview rendering.
 - Rejected Sixel converter output containing embedded terminal controls and sanitized control characters in terminal-facing filenames, paths, and errors.

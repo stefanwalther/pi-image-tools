@@ -154,8 +154,22 @@ function windowsSixelPowerShellRunner(spy) {
   };
 }
 
-function linuxSixelProcessRunner(spy) {
+/** Stands in for a host that has img2sixel but no ImageMagick. */
+function missingImageMagickRunner(spy) {
   return (command, args) => {
+    spy.push({ command, args: [...args] });
+    const error = new Error(`spawn ${command} ENOENT`);
+    error.code = "ENOENT";
+    return Promise.resolve({ status: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), error });
+  };
+}
+
+function linuxSixelProcessRunner(spy) {
+  const missing = missingImageMagickRunner(spy);
+  return (command, args) => {
+    if (command === "magick" || command === "convert") {
+      return missing(command, args);
+    }
     spy.push({ command, args: [...args] });
     if (args[0] === "--version") {
       return Promise.resolve({
@@ -186,6 +200,13 @@ function darwinSixelProcessRunner(spy) {
       return Promise.resolve({
         status: 0,
         stdout: Buffer.from("      SIXEL* SIXEL     rw-   DEC SIXEL Graphics Format\n"),
+        stderr: Buffer.alloc(0),
+      });
+    }
+    if (args.at(-1) === "rgb:-") {
+      return Promise.resolve({
+        status: 0,
+        stdout: Buffer.alloc(60 * 60 * 3, 0x20),
         stderr: Buffer.alloc(0),
       });
     }
@@ -264,16 +285,21 @@ test("Warp under tmux falls back to sixel on Windows (images disabled)", async (
   setCapabilities(WARP_UNDER_TMUX_CAPS);
   const spy = [];
 
+  const imageMagickSpy = [];
   const items = await buildPreviewItems([SAMPLE_IMAGE], {
     environment: {},
     platform: "win32",
     sixelPowerShellRunner: windowsSixelPowerShellRunner(spy),
+    sixelProcessRunner: missingImageMagickRunner(imageMagickSpy),
   });
 
   assert.equal(items.length, 1);
   assert.equal(items[0].protocol, "sixel");
   assert.equal(items[0].sixelSequence, WRAPPED_SIXEL_SEQUENCE);
   assert.equal(spy.length, 2, "expected detection then conversion PowerShell calls");
+  // Without ImageMagick there is no thumbnail; the transcript degrades to text.
+  assert.deepEqual(imageMagickSpy.map(({ command }) => command), ["magick", "convert"]);
+  assert.equal(items[0].thumbnail, undefined);
 });
 
 test("Warp under tmux falls back to sixel on Linux (images disabled)", async () => {
@@ -289,7 +315,12 @@ test("Warp under tmux falls back to sixel on Linux (images disabled)", async () 
   assert.equal(items.length, 1);
   assert.equal(items[0].protocol, "sixel");
   assert.equal(items[0].sixelSequence, WRAPPED_SIXEL_SEQUENCE);
-  assert.equal(spy.length, 2, "expected detection then conversion img2sixel calls");
+  assert.deepEqual(
+    spy.map(({ command }) => command),
+    ["img2sixel", "img2sixel", "magick", "convert"],
+    "expected img2sixel detection + conversion, then a failed ImageMagick thumbnail probe",
+  );
+  assert.equal(items[0].thumbnail, undefined);
 });
 
 test("Warp under tmux on macOS uses Sixel after verifying client support", async () => {
@@ -305,7 +336,10 @@ test("Warp under tmux on macOS uses Sixel after verifying client support", async
   assert.equal(items.length, 1);
   assert.equal(items[0].protocol, "sixel");
   assert.equal(items[0].sixelSequence, WRAPPED_SIXEL_SEQUENCE);
-  assert.deepEqual(spy.map(({ command }) => command), ["tmux", "magick", "magick"]);
+  assert.deepEqual(spy.map(({ command }) => command), ["tmux", "magick", "magick", "magick"]);
+  // Sixel stays the confirmation preview; the transcript gets text cells.
+  assert.equal(spy.at(-1).args.at(-1), "rgb:-");
+  assert.equal(items[0].thumbnail.rows, 30);
 });
 
 // ---------------------------------------------------------------------------

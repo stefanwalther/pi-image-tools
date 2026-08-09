@@ -154,6 +154,7 @@ Pi's built-in image paste shortcut is not overridden by default. Images added th
 | `PI_IMAGE_TOOLS_RECENT_CACHE_ENABLED` | Set to `0`, `false`, `no`, or `off` to disable clipboard-image caching | Enabled |
 | `PI_IMAGE_TOOLS_RECENT_CACHE_MAX_AGE_HOURS` | Maximum age for extension-owned cached images | `24` |
 | `PI_IMAGE_TOOLS_MAX_IMAGE_BYTES` | Maximum accepted image payload size before attachment, recent-cache writes, or external conversion | `20971520` (20 MB) |
+| `PI_IMAGE_TOOLS_DISABLE_THUMBNAIL` | Set to `1`, `true`, `yes`, or `on` to skip transcript thumbnails and show a text line instead | Enabled |
 
 Example:
 
@@ -296,10 +297,14 @@ Clipboard and recent-image actions first open a temporary confirmation component
 
 After submission, the extension renders previews inside the user-message area.
 
+The two previews deliberately use different renderers. The pre-send confirmation is transient and uses the full-resolution image protocol. The transcript preview is permanent and sits in a region the TUI repaints continuously, so on terminals without direct image-protocol support it uses a **half-block text thumbnail** instead of Sixel: a resident Sixel image is re-transmitted by terminal multiplexers on every repaint, which makes the image flicker at the TUI's render rate. Text cells cost nothing to keep on screen and are diffed away while unchanged.
+
 Preview behavior:
 - visual confirmation accepts at most **3 images** per submission and fails closed unless every image can render
 - up to **3 submitted images** are previewed per message
 - native TUI image rendering is used when Pi reports direct image-protocol support
+- the transcript preview never renders Sixel; it uses a truecolor half-block thumbnail, and falls back to a text line when ImageMagick or truecolor is unavailable
+- transcript thumbnails preserve layout and colour but not fine detail; the pre-send confirmation remains the full-resolution view
 - inside tmux on macOS, Sixel is used only when the attached tmux client advertises `sixel` and `magick` or `convert` reports Sixel write support
 - unverified WezTerm/iTerm2 tmux passthrough is not used: if neither native rendering nor the verified Sixel path is available, confirmation fails closed
 - Sixel rendering is attempted on Windows when the PowerShell `Sixel` module is already installed and on Linux when `img2sixel` is available on `PATH`
@@ -356,6 +361,7 @@ pi-image-tools/
 │   ├── imagemagick-limits.ts   # Shared external-converter resource limits
 │   ├── image-size.ts           # Shared image byte-size limits
 │   ├── recent-images.ts        # Recent image discovery and cache management
+│   ├── half-block-thumbnail.ts # Text-cell thumbnail rendering for the transcript
 │   ├── image-preview.ts        # Preview building and Sixel/native rendering
 │   ├── inline-user-preview.ts  # Inline preview patching for user messages
 │   ├── keybindings.ts          # Keyboard shortcut registration

@@ -25,6 +25,11 @@ import {
   normalizeBase64Data,
 } from "./image-size.js";
 import { assertImageBytesMatchMimeType, mimeTypeToExtension } from "./image-mime.js";
+import {
+  calculateThumbnailPixelSize,
+  renderHalfBlockThumbnail,
+  type HalfBlockThumbnail,
+} from "./half-block-thumbnail.js";
 import { logPreviewEvent, logPreviewHandlerError } from "./preview-logging.js";
 import { runBufferedCommand, runPowerShellCommandAsync, type BufferedCommandResult, type PowerShellCommandResult, type RunPowerShellCommandOptions } from "./powershell.js";
 import { buildSixelRenderLines, ensureCompleteSixelSequence } from "./sixel-protocol.js";
@@ -42,6 +47,10 @@ const SIXEL_DETECTION_TIMEOUT_MS = 15_000;
 const SIXEL_DETECTION_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 const FORCE_SIXEL_ENV_VAR = "PI_IMAGE_TOOLS_FORCE_SIXEL";
 const DISABLE_SIXEL_ENV_VAR = "PI_IMAGE_TOOLS_DISABLE_SIXEL";
+const DISABLE_THUMBNAIL_ENV_VAR = "PI_IMAGE_TOOLS_DISABLE_THUMBNAIL";
+const THUMBNAIL_PROCESS_TIMEOUT_MS = 30_000;
+const THUMBNAIL_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const THUMBNAIL_COMMAND_CANDIDATES = ["magick", "convert"] as const;
 
 export type ImagePayload = {
   type: "image";
@@ -81,6 +90,13 @@ export type ImagePreviewItem = {
   sixelSequence?: string;
   data?: string;
   warning?: string;
+  /**
+   * Text-cell rendering of the image, used by the persistent transcript
+   * preview. Sixel and Kitty payloads are resident terminal image objects; a
+   * multiplexer re-transmits them on every pane repaint, which makes them a
+   * poor fit for a region the TUI repaints continuously.
+   */
+  thumbnail?: HalfBlockThumbnail;
 };
 
 export interface ImagePreviewTheme {
@@ -516,6 +532,116 @@ Write-Output $rendered
   }
 }
 
+let cachedThumbnailCommand: string | undefined;
+
+function shouldBuildThumbnail(environment: NodeJS.ProcessEnv, trueColor: boolean): boolean {
+  if (isTruthyEnvFlag(environment[DISABLE_THUMBNAIL_ENV_VAR])) {
+    return false;
+  }
+
+  return trueColor;
+}
+
+/**
+ * Render the image into half-block text cells via ImageMagick's raw RGB writer.
+ *
+ * The converter only ever hands back binary pixel data; every escape sequence
+ * in the result is generated locally from clamped channel values.
+ */
+async function convertImageToThumbnail(
+  image: ImagePayload,
+  maxWidthCells: number,
+  processRunner: SixelProcessRunner = runBufferedCommand,
+): Promise<{ thumbnail?: HalfBlockThumbnail; error?: string }> {
+  const dimensions = getImageDimensions(image.data, image.mimeType);
+  if (!dimensions) {
+    return { error: "Thumbnail rendering failed: unsupported image dimensions." };
+  }
+
+  const { widthPx, heightPx } = calculateThumbnailPixelSize(
+    dimensions.widthPx,
+    dimensions.heightPx,
+    maxWidthCells,
+  );
+
+  const tempBaseDir = mkdtempSync(join(tmpdir(), "pi-image-tools-thumb-"));
+  try {
+    const normalizedData = normalizeBase64Data(image.data);
+    assertImageWithinByteLimit(getBase64DecodedByteLength(normalizedData), "Preview image");
+    const bytes = Buffer.from(normalizedData, "base64");
+    if (bytes.length === 0) {
+      return { error: "Thumbnail rendering failed: clipboard payload was empty." };
+    }
+
+    const canonicalMimeType = assertImageBytesMatchMimeType(bytes, image.mimeType, "Preview image");
+    const imagePath = join(tempBaseDir, `preview.${mimeTypeToExtension(canonicalMimeType)}`);
+    writeFileSync(imagePath, bytes, { flag: "wx", mode: 0o600 });
+
+    // Only a working converter is remembered. A failure is never cached, so a
+    // transient ImageMagick problem cannot disable thumbnails for the session.
+    const useCache = processRunner === runBufferedCommand;
+    const candidates =
+      useCache && cachedThumbnailCommand ? [cachedThumbnailCommand] : THUMBNAIL_COMMAND_CANDIDATES;
+
+    let lastError = "ImageMagick is unavailable for thumbnail rendering.";
+    for (const command of candidates) {
+      const result = await processRunner(
+        command,
+        [
+          ...IMAGEMAGICK_RESOURCE_LIMIT_ARGS,
+          imagePath,
+          "-alpha", "remove",
+          "-alpha", "off",
+          "-resize", `${widthPx}x${heightPx}!`,
+          "-depth", "8",
+          "rgb:-",
+        ],
+        {
+          timeout: THUMBNAIL_PROCESS_TIMEOUT_MS,
+          maxBuffer: THUMBNAIL_MAX_BUFFER_BYTES,
+        },
+      );
+
+      if (result.error) {
+        if (isErrnoLike(result.error, "ENOENT")) {
+          continue;
+        }
+        lastError = `Thumbnail rendering failed: ${getErrorMessage(result.error)}`;
+        continue;
+      }
+
+      if (result.status !== 0) {
+        lastError =
+          normalizeText(result.stderr.toString("utf8")) ||
+          `Thumbnail rendering failed with status ${result.status}.`;
+        continue;
+      }
+
+      const thumbnail = renderHalfBlockThumbnail(result.stdout, widthPx, heightPx);
+      if (thumbnail.lines.length === 0) {
+        lastError = "Thumbnail rendering produced empty output.";
+        continue;
+      }
+
+      if (useCache) {
+        cachedThumbnailCommand = command;
+      }
+      return { thumbnail };
+    }
+
+    return { error: lastError };
+  } catch (error) {
+    return { error: `Thumbnail rendering failed: ${getErrorMessage(error)}` };
+  } finally {
+    try {
+      rmSync(tempBaseDir, { recursive: true, force: true });
+    } catch (error) {
+      // Temp-directory cleanup is best-effort; the OS reclaims leftover dirs.
+      void error;
+    }
+  }
+}
+
 function validateImagePayload(
   image: ImagePayload,
   environment: NodeJS.ProcessEnv,
@@ -544,6 +670,8 @@ export type BuildPreviewItemsOptions = TerminalImageWidthOptions & {
   platform?: NodeJS.Platform;
   sixelProcessRunner?: SixelProcessRunner;
   sixelPowerShellRunner?: SixelPowerShellRunner;
+  /** Overrides the detected truecolor capability. Tests inject this. */
+  trueColor?: boolean;
 };
 
 export async function buildPreviewItems(
@@ -600,12 +728,28 @@ export async function buildPreviewItems(
           rows,
           maxWidthCells,
         });
+
+        // The transcript preview must not hold a resident image object, so
+        // build a text-cell thumbnail alongside the Sixel confirmation preview.
+        let thumbnail: HalfBlockThumbnail | undefined;
+        if (shouldBuildThumbnail(environment, options.trueColor ?? getCapabilities().trueColor)) {
+          const thumbnailResult = await convertImageToThumbnail(image, maxWidthCells, processRunner);
+          thumbnail = thumbnailResult.thumbnail;
+          logPreviewEvent(options.logger, "image-preview.thumbnail.rendered", {
+            mimeType: image.mimeType,
+            columns: thumbnail?.columns ?? 0,
+            rows: thumbnail?.rows ?? 0,
+            error: thumbnailResult.error ?? null,
+          });
+        }
+
         items.push({
           protocol: "sixel",
           mimeType: image.mimeType,
           rows,
           maxWidthCells,
           sixelSequence: conversion.sequence,
+          thumbnail,
         });
         continue;
       }

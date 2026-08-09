@@ -60,6 +60,19 @@ export function ensureCompleteSixelSequence(sequence: string): string {
   return `${SIXEL_DCS_PREFIX}${payload}${STRING_TERMINATOR}`;
 }
 
+/**
+ * The rows reserved above the image are rendered as a single space rather than
+ * an empty string.
+ *
+ * A terminal multiplexer keeps a Sixel image alive until something writes to a
+ * line the image covers. The reserved rows are the only lines the TUI owns
+ * inside the painted area, and the painted height is usually smaller than the
+ * reserved height, so the image never reaches the marker line. If those rows
+ * render as "" they stay byte-identical when the preview closes, the
+ * differential renderer never repaints them, and the multiplexer keeps an
+ * orphaned image that it re-transmits on every later repaint. A space makes the
+ * rows change when the preview goes away, which releases the image.
+ */
 export function buildSixelRenderLines(sequence: string, rows: number): string[] {
   const safeRows = sanitizeRows(rows);
   const completeSequence = ensureCompleteSixelSequence(sequence);
@@ -67,7 +80,7 @@ export function buildSixelRenderLines(sequence: string, rows: number): string[] 
     return [];
   }
 
-  const lines = Array.from({ length: Math.max(0, safeRows - 1) }, () => "");
+  const lines = Array.from({ length: Math.max(0, safeRows - 1) }, () => " ");
   const moveUp = safeRows > 1 ? `\x1b[${safeRows - 1}A` : "";
   return [...lines, `${SIXEL_IMAGE_LINE_MARKER}${moveUp}${completeSequence}`];
 }
