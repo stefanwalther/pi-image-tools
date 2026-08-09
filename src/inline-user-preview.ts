@@ -9,10 +9,10 @@ import { isRecord } from "./config.js";
 import type { DebugLogger } from "./debug-logger.js";
 import { buildPreviewItems, type ImagePayload, type ImagePreviewItem } from "./image-preview.js";
 import { logPreviewHandlerError } from "./preview-logging.js";
-import { buildSixelRenderLines, isInlineImageProtocolLine } from "./sixel-protocol.js";
+import { isInlineImageProtocolLine } from "./sixel-protocol.js";
 import { setActiveTerminalImageSettingsCwd } from "./terminal-image-width.js";
 
-const INLINE_PREVIEW_PATCH_VERSION = "pi-image-tools-inline-preview-chat-component-v4";
+const INLINE_PREVIEW_PATCH_VERSION = "pi-image-tools-inline-preview-chat-component-v5";
 const PREPARE_SUBMITTED_PREVIEW_TIMEOUT_MS = 2_500;
 
 type UserMessageInstance = {
@@ -59,13 +59,22 @@ class ImagePreviewChatComponent {
   }
 }
 
-function buildNativeLines(item: ImagePreviewItem, width: number): string[] {
-  if (!item.data) {
-    return [];
+/**
+ * Kitty placements carry an image id that is allocated per {@link Image}
+ * instance. Constructing one inside render() would mint a new id on every
+ * frame, so the TUI would see a changed line, delete the previous placement and
+ * re-transmit the whole payload for every repaint. Keep one instance per item.
+ */
+const nativeImages = new WeakMap<ImagePreviewItem, Image>();
+
+function getNativeImage(item: ImagePreviewItem, data: string): Image {
+  const existing = nativeImages.get(item);
+  if (existing) {
+    return existing;
   }
 
   const image = new Image(
-    item.data,
+    data,
     item.mimeType,
     {
       fallbackColor: (text: string) => text,
@@ -74,8 +83,16 @@ function buildNativeLines(item: ImagePreviewItem, width: number): string[] {
       maxWidthCells: item.maxWidthCells,
     },
   );
+  nativeImages.set(item, image);
+  return image;
+}
 
-  return image.render(Math.max(8, width));
+function buildNativeLines(item: ImagePreviewItem, width: number): string[] {
+  if (!item.data) {
+    return [];
+  }
+
+  return getNativeImage(item, item.data).render(Math.max(8, width));
 }
 
 function fitLineToWidth(line: string, width: number): string {
@@ -95,7 +112,12 @@ function fitLinesToWidth(lines: readonly string[], width: number): string[] {
   return lines.map((line) => fitLineToWidth(line, width));
 }
 
-function renderPreviewLines(items: readonly ImagePreviewItem[], width: number): string[] {
+function imageDescriptionText(item: ImagePreviewItem): string {
+  return `[󰈟 ${item.mimeType} attached — preview shown before sending]`;
+}
+
+/** Exported as a test seam for the transcript preview renderer. */
+export function renderPreviewLines(items: readonly ImagePreviewItem[], width: number): string[] {
   if (items.length === 0) {
     return [];
   }
@@ -105,8 +127,14 @@ function renderPreviewLines(items: readonly ImagePreviewItem[], width: number): 
   for (const item of items) {
     lines.push("");
 
-    if (item.protocol === "sixel" && item.sixelSequence) {
-      lines.push(...buildSixelRenderLines(item.sixelSequence, item.rows));
+    if (item.thumbnail && item.thumbnail.lines.length > 0) {
+      // Plain text cells: no resident image object for the multiplexer to
+      // re-transmit while the TUI repaints this region.
+      lines.push(...item.thumbnail.lines);
+    } else if (item.protocol === "sixel") {
+      // Sixel is deliberately not used here. Without a thumbnail the transcript
+      // falls back to text rather than parking an image in a repainted region.
+      lines.push(imageDescriptionText(item));
     } else {
       lines.push(...buildNativeLines(item, width));
     }

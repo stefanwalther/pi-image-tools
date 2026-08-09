@@ -245,6 +245,14 @@ test("macOS tmux uses ImageMagick Sixel only when tmux advertises support", asyn
         stderr: Buffer.alloc(0),
       };
     }
+    if (args.at(-1) === "rgb:-") {
+      // 60x60 pixels of 8-bit RGB, matching the requested thumbnail grid.
+      return {
+        status: 0,
+        stdout: Buffer.alloc(60 * 60 * 3, 0x40),
+        stderr: Buffer.alloc(0),
+      };
+    }
     return {
       status: 0,
       stdout: Buffer.from("q\"1;1;1;1#0~~"),
@@ -256,18 +264,79 @@ test("macOS tmux uses ImageMagick Sixel only when tmux advertises support", asyn
     environment: { TMUX: "/tmp/tmux", WEZTERM_PANE: "1" },
     platform: "darwin",
     sixelProcessRunner: runner,
+    trueColor: true,
   });
 
   assert.equal(items.length, 1);
   assert.equal(items[0].protocol, "sixel");
   assert.equal(items[0].sixelSequence, "\x1bPq\"1;1;1;1#0~~\x1b\\");
-  assert.deepEqual(calls.map(({ command }) => command), ["tmux", "magick", "magick"]);
+  assert.deepEqual(calls.map(({ command }) => command), ["tmux", "magick", "magick", "magick"]);
   assert.deepEqual(calls[0].args, ["display-message", "-p", "#{client_termfeatures}"]);
   assert.equal(calls[0].options.timeout, 15_000);
   assert.deepEqual(calls[1].args, ["-list", "format"]);
   assert.equal(calls[1].options.timeout, 15_000);
   assert.equal(calls[2].args.at(-1), "sixel:-");
   assert.equal(calls[2].args.includes("-resize"), true);
+  // The transcript thumbnail is rendered from raw pixels in the same pass.
+  assert.equal(calls[3].args.at(-1), "rgb:-");
+  assert.equal(calls[3].args.includes("60x60!"), true);
+  assert.equal(items[0].thumbnail.columns, 60);
+  assert.equal(items[0].thumbnail.rows, 30);
+});
+
+test("transcript thumbnail is skipped when the terminal lacks truecolor", async () => {
+  const calls = [];
+  const items = await buildPreviewItems([SAMPLE_IMAGE], {
+    environment: { TMUX: "/tmp/tmux", WEZTERM_PANE: "1" },
+    platform: "darwin",
+    trueColor: false,
+    sixelProcessRunner: async (command, args) => {
+      calls.push({ command, args: [...args] });
+      if (command === "tmux") {
+        return { status: 0, stdout: Buffer.from("RGB,sixel\n"), stderr: Buffer.alloc(0) };
+      }
+      if (args[0] === "-list") {
+        return {
+          status: 0,
+          stdout: Buffer.from("      SIXEL* SIXEL     rw-   DEC SIXEL Graphics Format\n"),
+          stderr: Buffer.alloc(0),
+        };
+      }
+      return { status: 0, stdout: Buffer.from("q\"1;1;1;1#0~~"), stderr: Buffer.alloc(0) };
+    },
+  });
+
+  assert.equal(items[0].protocol, "sixel");
+  assert.equal(items[0].thumbnail, undefined);
+  assert.equal(calls.some(({ args }) => args.at(-1) === "rgb:-"), false);
+});
+
+test("a failed thumbnail conversion leaves the Sixel confirmation preview intact", async () => {
+  const items = await buildPreviewItems([SAMPLE_IMAGE], {
+    environment: { TMUX: "/tmp/tmux", WEZTERM_PANE: "1" },
+    platform: "darwin",
+    trueColor: true,
+    sixelProcessRunner: async (command, args) => {
+      if (command === "tmux") {
+        return { status: 0, stdout: Buffer.from("RGB,sixel\n"), stderr: Buffer.alloc(0) };
+      }
+      if (args[0] === "-list") {
+        return {
+          status: 0,
+          stdout: Buffer.from("      SIXEL* SIXEL     rw-   DEC SIXEL Graphics Format\n"),
+          stderr: Buffer.alloc(0),
+        };
+      }
+      if (args.at(-1) === "rgb:-") {
+        return { status: 1, stdout: Buffer.alloc(0), stderr: Buffer.from("convert failed\n") };
+      }
+      return { status: 0, stdout: Buffer.from("q\"1;1;1;1#0~~"), stderr: Buffer.alloc(0) };
+    },
+  });
+
+  assert.equal(items[0].protocol, "sixel");
+  assert.equal(items[0].sixelSequence, "\x1bPq\"1;1;1;1#0~~\x1b\\");
+  assert.equal(items[0].thumbnail, undefined);
 });
 
 test("macOS tmux fails closed when the client lacks Sixel support", async () => {
